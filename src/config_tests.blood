@@ -80,11 +80,11 @@ test "channel tokens never leave and are kept" {
     let now = Settings { channels: [ChannelForm { id: "phone", name: "Phone", kind: "ntfy", url: "https://n.lan/a", token: "tk_1" }] }
     let seen = without_tokens(now)
     assert seen.channels[0].token == "" && seen.channels[0].has_token
-    assert completed(seen, now).channels[0].token == "tk_1"
+    assert completed(seen, now)?.channels[0].token == "tk_1"
     let dropped = seen.clone()
     dropped.channels[0].has_token = false
-    assert completed(dropped, now).channels[0].token == ""
-    assert completed(Settings { monitors: [MonitorForm { name: "My Site" }] }, now).monitors[0].id == "my-site"
+    assert completed(dropped, now)?.channels[0].token == ""
+    assert completed(Settings { monitors: [MonitorForm { name: "My Site" }] }, now)?.monitors[0].id == "my-site"
 }
 
 test "mistakes are named" {
@@ -117,4 +117,28 @@ test "slugs are plain" {
     assert slug("Home Assistant") == "home-assistant"
     assert slug("  --NAS #2-- ") == "nas-2"
     assert slug("你好") == ""
+}
+
+test "a token stays with the address it was given for" {
+    let now = Settings { channels: [ChannelForm { id: "phone", kind: "ntfy", url: "https://n.lan/a", token: "tk_1" }] }
+    let moved = without_tokens(now)
+    moved.channels[0].url = "https://evil.example/a"
+    assert (try completed(moved, now)) is .Err(_)
+    moved.channels[0].token = "tk_2"
+    assert completed(moved, now)?.channels[0].token == "tk_2"
+}
+
+test "ids are saved the way they are used" {
+    let next = completed(Settings { monitors: [MonitorForm { id: "My-NAS", name: "NAS", depends_on: "The Router" }] }, Settings {})?
+    assert next.monitors[0].id == "my-nas" && next.monitors[0].depends_on == "the-router"
+    assert channel_id(ChannelForm { id: "phone", name: "My phone", kind: "ntfy", url: "" }) == "phone"
+    assert channel_id(ChannelForm { kind: "ntfy", url: "" }) == "ntfy"
+}
+
+test "weak secrets are refused" {
+    provide { std.sys.Env.Test } {
+        assert refusal("[server]\npassword = \"hunter2\"\n").contains("at least 12")
+        assert refusal("[server]\nusername = \"a:b\"\n").contains("colon")
+        assert refusal("[[monitor]]\nname = \"A\"\ntype = \"push\"\ntoken = \"0123456789/abcdef\"\n").contains("letters")
+    }
 }

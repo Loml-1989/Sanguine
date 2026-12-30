@@ -51,7 +51,7 @@ name = "Job"
 type = "push"
 token = "0123456789abcdef"
 EOF
-export SMOKE_PASSWORD=smoke
+export SMOKE_PASSWORD=smoke-test-password
 "$bin" --config "$dir/sanguine.toml" --check || fail "--check refused a good file"
 "$bin" --config "$dir/sanguine.toml" 2>"$dir/log" &
 main=$!
@@ -66,24 +66,24 @@ done
 "$bin" --config "$dir/sanguine.toml" --healthcheck || fail "--healthcheck failed"
 [ "$(curl -s -o /dev/null -w '%{http_code}' "$at/api/status")" = 401 ] || fail "the API opened without a password"
 curl -fsS -X POST "$at/api/push/0123456789abcdef" >/dev/null || fail "the push was refused"
-curl -fsS -u admin:smoke "$at/" | grep -q 'src="/app.js"' || fail "no dashboard"
+curl -fsS -u admin:smoke-test-password "$at/" | grep -q 'src="/app.js"' || fail "no dashboard"
 
 ok=""
 for _ in $(seq 60); do
-  if curl -fsS -u admin:smoke "$at/api/status" | python3 -c '
+  if curl -fsS -u admin:smoke-test-password "$at/api/status" | python3 -c '
 import json, sys
 got = {m["id"]: m["health"] for m in json.load(sys.stdin)["monitors"]}
 sys.exit(got != {"web": "Up", "moved": "Up", "port": "Up", "dead": "Down", "job": "Up"})'; then ok=1; break; fi
   sleep 0.5
 done
-[ -n "$ok" ] || fail "wrong states: $(curl -s -u admin:smoke "$at/metrics")"
+[ -n "$ok" ] || fail "wrong states: $(curl -s -u admin:smoke-test-password "$at/metrics")"
 
-code=$(curl -s -o /dev/null -w '%{http_code}' -u admin:smoke -X PUT -H 'Content-Type: application/json' "$at/api/settings" -d '{}')
+code=$(curl -s -o /dev/null -w '%{http_code}' -u admin:smoke-test-password -X PUT -H 'Content-Type: application/json' "$at/api/settings" -d '{}')
 [ "$code" = 403 ] || fail "settings could be changed without the header"
-curl -fsS -u admin:smoke -X PUT -H 'X-Sanguine: 1' -H 'Content-Type: application/json' "$at/api/settings" \
+curl -fsS -u admin:smoke-test-password -X PUT -H 'X-Sanguine: 1' -H 'Content-Type: application/json' "$at/api/settings" \
   -d '{"version":1,"revision":0,"title":"Smoke","show_targets":false,"channels":[],"monitors":[{"name":"Added","url":"http://127.0.0.1:'"$web"'/"}]}' >/dev/null || fail "the settings were refused"
 sleep 3
-curl -fsS -u admin:smoke "$at/metrics" | grep -q '^sanguine_up{id="added",.*} 1$' || fail "the added monitor wasn't checked"
+curl -fsS -u admin:smoke-test-password "$at/metrics" | grep -q '^sanguine_up{id="added",.*} 1$' || fail "the added monitor wasn't checked"
 [ "$(stat -c %a "$dir/data/settings.json")" = 600 ] || fail "others can read the settings"
 
 kill -TERM "$main"

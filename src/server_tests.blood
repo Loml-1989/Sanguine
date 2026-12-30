@@ -59,13 +59,22 @@ test "an answer is judged by status and keyword" {
     assert answer_fault(m, 503, "ready") == "answered with status 503"
 }
 
+/// Pages from the stub client, refused as the real ones are.
+priv layer Pages.Stub: Pages needs { http.Client, http.HostLookup } {
+    fn fetch(ask: http.ClientRequest, inside: bool) -> http.ClientResponse fails { http.ClientError } {
+        let host = (try http.parse_url(ask.url)).ok() is .Some(u) && !inside && is_inside(u.host)
+        if host { fail http.ClientError.Request { method: http.Method.Get, url: ask.url.clone(), kind: http.RequestError.PrivateAddress { host: "", addr: "" } } }
+        http.Client.execute(ask)?
+    }
+}
+
 test "an http check reads the real answer" {
     let m = Monitor { id: "wiki", name: "Wiki", target: "http://wiki.lan/health", keyword: "ready" }
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, http.LiteralLookup, std.sys.Net.Live } {
+    provide { http.Client.Stub(.empty()), Pages.Stub, std.sys.Clock.Fixed, http.LiteralLookup, std.sys.Net.Live } {
         http.ClientStubCtrl.on_get("/health", 200, "ready")
         assert probe(m).ok
     }
-    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, http.LiteralLookup, std.sys.Net.Live } {
+    provide { http.Client.Stub(.empty()), Pages.Stub, std.sys.Clock.Fixed, http.LiteralLookup, std.sys.Net.Live } {
         http.ClientStubCtrl.on_get("/health", 502, "bad gateway")
         assert probe(m).reason == "answered with status 502"
     }
@@ -85,12 +94,12 @@ priv fn redirect(from: str, to: str) needs { http.ClientStubCtrl } fails { http.
 }
 
 /// What a check of `url` says, following up to `redirects`.
-priv fn fault_at(url: str, redirects: u64) -> str needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock } {
+priv fn fault_at(url: str, redirects: u64) -> str needs { Pages, http.HostLookup, std.sys.Net, std.sys.Clock } {
     probe(Monitor { id: "a", name: "A", target: url.clone(), redirects }).reason
 }
 
 test "redirects are followed, but not into the home network" {
-    provide { http.Client.Stub(.empty()), HomeNames, std.sys.Clock.Fixed, std.sys.Net.Live } {
+    provide { http.Client.Stub(.empty()), Pages.Stub, HomeNames, std.sys.Clock.Fixed, std.sys.Net.Live } {
         redirect("http://example.com/", "https://www.example.com/start")?
         http.ClientStubCtrl.on(.Get, .Url("https://www.example.com/start"), 200, "hello")
         redirect("https://loop.com/", "/")?
@@ -110,13 +119,13 @@ test "redirects are followed, but not into the home network" {
 
 test "history is kept on disk and a damaged file is set aside" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
-        assert load_history("/data")?.is_empty()
+        assert load_history("/data")?.monitors.is_empty()
         let w = small_world()
         let _ = w.settle(0, Outcome { ok: true, ms: 7 }, 0, 0)
-        save_history("/data", w.save_text(0, 0, true) ?? "")
-        assert load_history("/data")?[0].health == Health.Up
+        assert save_history("/data", w.save_text(0, 0, true) ?? "")
+        assert load_history("/data")?.monitors[0].health == Health.Up
         std.sys.write_text("/data/state.json", "{ half a fi")?
-        assert load_history("/data")?.is_empty()
+        assert load_history("/data")?.monitors.is_empty()
         assert std.sys.Fs.read_text("/data/state.json.damaged-0")? == "{ half a fi"
     }
 }
@@ -171,5 +180,65 @@ test "without a password, settings can be changed on this machine only" {
             assert http.call(.Get, "/api/status", HERE).status == 200
             assert http.call(.Post, "/api/monitors/wiki/pause", "Host: 192.168.1.5\r\nX-Sanguine: 1\r\n").status == 403
         }
+    }
+}
+
+/// What the outside world says about `mixed.com` changes with the kind of address.
+priv layer MixedNames: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        match host {
+            "both.com" => ["1.1.1.1", "192.168.1.1"],
+            "home.com" => ["2606:4700:4700::1111", "192.168.1.1"],
+            "six.com" => ["1.1.1.1", "fd00::1"],
+            _ => ["1.1.1.1"],
+        }
+    }
+}
+
+test "a name is at home only if all its IPv4 addresses are" {
+    provide { MixedNames } {
+        assert !is_inside("both.com") && is_inside("home.com") && !is_inside("six.com")
+    }
+}
+
+test "the real client refuses a private address to a public page" {
+    provide { std.sys.Host, http.LiteralLookup, Pages.Live } {
+        let ask = http.ClientRequest.get("http://127.0.0.1:9/")
+        match (try Pages.fetch(ask, false)) {
+            .Err(http.ClientError.Request { kind, .. }) => assert kind is .PrivateAddress,
+            _ => assert false,
+        }
+        match (try Pages.fetch(ask, true)) {
+            .Err(http.ClientError.Request { kind, .. }) => assert !(kind is .PrivateAddress),
+            _ => assert false,
+        }
+    }
+}
+
+test "a long page is judged without its keyword" {
+    let m = Monitor { id: "a", name: "A", keyword: "ready" }
+    assert long_answer_fault(m, 200).contains("too long")
+    assert long_answer_fault(m, 500) == "answered with status 500"
+    assert long_answer_fault(Monitor { id: "a", name: "A" }, 200) == ""
+}
+
+test "an alert says what went wrong with it, and that it is late" {
+    let n = Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 1000 }
+    for (status, refused) in [(200u16, false), (403u16, true), (429u16, false), (500u16, false)] {
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on(.Post, .Url("http://ntfy.lan/a"), status, "")
+            let r = send_once(phone(), n, 1001)
+            assert r.fault.is_empty() == (status == 200) && r.refused == refused
+        }
+    }
+    assert sentence_at(n, 1001) == "NAS is down: x"
+    assert sentence_at(n, 1300) == "NAS is down: x (this alert is 5 min late)"
+}
+
+test "settings from a newer version are refused, not lost" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/settings.json", "{\"version\":2}")?
+        assert (try load_settings("/data", Settings {})) is .Err(_)
     }
 }

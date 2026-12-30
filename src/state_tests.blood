@@ -51,7 +51,7 @@ test "a failure is looked at again sooner" {
 }
 
 test "a service behind a dead router stays quiet until the router is back" {
-    let w = world_of([web("Router", retries: 0), web("Wiki", "router", 0)])
+    let w = world_of([web("Router", "", 0), web("Wiki", "router", 0)])
     assert w.settle(0, bad(), 0, 1000) is .Some(_)
     assert w.settle(1, bad(), 0, 1001) is .None
     assert w.settle(1, bad(), 60_000, 1061) is .None
@@ -62,7 +62,7 @@ test "a service behind a dead router stays quiet until the router is back" {
 }
 
 test "a service that came back with its router says nothing" {
-    let w = world_of([web("Router", retries: 0), web("Wiki", "router", 0)])
+    let w = world_of([web("Router", "", 0), web("Wiki", "router", 0)])
     let _ = w.settle(0, bad(), 0, 1000)
     let _ = w.settle(1, bad(), 0, 1001)
     let _ = w.settle(0, GOOD, 60_000, 1062)
@@ -116,19 +116,19 @@ test "a push that is late is an outage" {
 }
 
 test "history survives a restart without a second alert" {
-    let first = world_of([web("NAS", retries: 0)])
+    let first = world_of([web("NAS", "", 0)])
     let _ = first.settle(0, bad(), 0, 1000)
     let .Some(text) = first.save_text(0, 1000, true) else { assert false; return }
     let saved = std.json.decode<Saved>(text)?
     assert saved.version == SAVED_VERSION
-    let second = World.new(Plan { monitors: [web("NAS", retries: 0)] }, saved.monitors.view_of(), 5000)
+    let second = World.new(Plan { monitors: [web("NAS", "", 0)] }, saved.monitors.view_of(), 5000)
     assert second.settle(0, bad(), 0, 5000) is .None
     let .Some(up) = second.settle(0, GOOD, 60_000, 5060) else { assert false; return }
     assert up.up && up.down_s == 4060
 }
 
 test "history stays small" {
-    let w = world_of([web("NAS", retries: 0)])
+    let w = world_of([web("NAS", "", 0)])
     for i in 0..400u64 {
         let _ = w.settle(0, if i % 2 == 0 { bad() } else { GOOD.clone() }, i * 1000, i * 86_400)
     }
@@ -149,11 +149,11 @@ test "time reads like speech" {
 }
 
 test "a check of old settings is dropped, and history survives new ones" {
-    let w = world_of([web("NAS", retries: 0)])
+    let w = world_of([web("NAS", "", 0)])
     let _ = w.settle(0, GOOD, 0, 1000)
     let late: Vec<Notice> = []
     let .Some(job) = w.claim(60_000, 1060, mut late) else { assert false; return }
-    let changed = web("NAS", retries: 0)
+    let changed = web("NAS", "", 0)
     changed.target = "http://y"
     w.apply(Plan { monitors: [changed, web("New")] }, 1061)
     assert w.finish(job, bad(), 61_000, 1061) is .None
@@ -165,10 +165,10 @@ test "a check of old settings is dropped, and history survives new ones" {
 }
 
 test "a check under way outlasts a change to something else" {
-    let w = world_of([web("NAS", retries: 0)])
+    let w = world_of([web("NAS", "", 0)])
     let late: Vec<Notice> = []
     let .Some(job) = w.claim(0, 1000, mut late) else { assert false; return }
-    w.apply(Plan { monitors: [web("NAS", retries: 0), web("New")] }, 1001)
+    w.apply(Plan { monitors: [web("NAS", "", 0), web("New")] }, 1001)
     assert w.finish(job, bad(), 1_000, 1001) is .Some(_)
 }
 
@@ -186,7 +186,7 @@ test "a paused monitor is left alone" {
 }
 
 test "a mute holds an alert back until it ends" {
-    let w = world_of([web("NAS", retries: 0)])
+    let w = world_of([web("NAS", "", 0)])
     let _ = w.act("nas", Action.MuteUntil(2000), 1000)
     assert w.settle(0, bad(), 0, 1000) is .None
     assert w.settle(0, bad(), 60_000, 1999) is .None
@@ -202,4 +202,128 @@ test "a channel is tested once and remembers how it went" {
     assert w.next_test() is .None
     w.tested("phone", "the name could not be found", 1002)
     assert w.snapshot(1002).tests == [TestResult { channel: "phone", asked: 1000, at: 1002, fault: "the name could not be found" }]
+}
+
+priv fn phone() -> Channel { Channel { id: "phone", name: "Phone", kind: ChannelKind.Ntfy, url: "http://ntfy.lan/a" } }
+priv fn pager() -> Channel { Channel { id: "pager", name: "Pager", kind: ChannelKind.Webhook, url: "http://pager.lan/a" } }
+
+/// The world that starts from what `w` saves.
+priv fn restarted(mut w: World, plan: Plan, now_s: u64) -> World fails { std.json.Bad } {
+    let saved = std.json.decode<Saved>(w.save_text(0, now_s, true) ?? "")?
+    let next = World.new(plan.clone(), saved.monitors.view_of(), now_s)
+    next.resume_outbox(saved.outbox.view_of())
+    next
+}
+
+test "an outage that was held back is still news after a restart" {
+    let plan = Plan { monitors: [web("NAS", "", 0)] }
+    let first = World.new(plan.clone(), [], 1000)
+    let _ = first.act("nas", Action.MuteUntil(2000), 1000)
+    assert first.settle(0, bad(), 0, 1100) is .None
+    let second = restarted(mut first, plan, 1200)?
+    assert second.settle(0, bad(), 0, 1300) is .None
+    assert second.settle(0, bad(), 60_000, 2100) is .Some(_)
+}
+
+test "a push is late although the program restarted" {
+    let m = Monitor { id: "job", name: "Job", kind: Kind.Push, token: "0123456789abcdef", interval_s: 100, grace_s: 10 }
+    let plan = Plan { monitors: [m] }
+    let first = World.new(plan.clone(), [], 1000)
+    assert first.beat("0123456789abcdef", 1000)
+    let second = restarted(mut first, plan, 1090)?
+    let late: Vec<Notice> = []
+    let _ = second.claim(0, 1110, mut late)
+    assert late.is_empty()
+    let _ = second.claim(15_000, 1111, mut late)
+    assert late.len() == 1
+}
+
+test "a connection that worked in the same second is still checked again" {
+    let w = world_of([web("Internet", "", 0), web("Site", "internet", 0)])
+    let _ = w.settle(0, GOOD, 100, 1000)
+    assert w.settle(1, bad(), 600, 1000) is .None
+    assert w.settle(0, bad(), 700, 1000) is .Some(_)
+    assert w.settle(1, bad(), 10_600, 1010) is .None
+}
+
+test "a check asked for during a check still comes" {
+    let w = world_of([web("NAS")])
+    let late: Vec<Notice> = []
+    let .Some(job) = w.claim(0, 1000, mut late) else { assert false; return }
+    assert w.act("nas", Action.CheckNow, 1000)
+    assert w.claim(1, 1000, mut late) is .None
+    let _ = w.finish(job, GOOD, 1_000, 1001)
+    let .Some(next) = w.claim(1_001, 1001, mut late) else { assert false; return }
+    let _ = w.finish(next, GOOD, 1_002, 1001)
+    assert w.claim(1_003, 1001, mut late) is .None
+}
+
+test "each channel gets its alerts in order and a broken one holds up no other" {
+    let w = World.new(Plan { monitors: [web("NAS")], channels: [phone(), pager()] }, [], 1000)
+    let down = Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 1000 }
+    let up = Notice { id: "nas", name: "NAS", up: true, reason: "x", down_s: 9, at: 1009 }
+    w.post(down)
+    w.post(up)
+    let .Some(a) = w.next_parcel(1010) else { assert false; return }
+    let .Some(b) = w.next_parcel(1010) else { assert false; return }
+    assert a.channel.id == "phone" && b.channel.id == "pager" && a.notice == down && b.notice == down
+    // Both channels are busy.
+    assert w.next_parcel(1010) is .None
+    assert !w.delivered(a, Receipt { fault: "timed out" }, 1010)
+    assert !w.delivered(b, Receipt {}, 1010)
+    let .Some(c) = w.next_parcel(1010) else { assert false; return }
+    assert c.channel.id == "pager" && c.notice == up
+    assert !w.delivered(c, Receipt {}, 1010)
+    assert w.next_parcel(1011) is .None
+    let .Some(d) = w.next_parcel(1012) else { assert false; return }
+    assert d.channel.id == "phone" && d.notice == down
+}
+
+test "an alert outlasts a restart and is given up in the end" {
+    let plan = Plan { monitors: [web("NAS")], channels: [phone()] }
+    let first = World.new(plan.clone(), [], 1000)
+    first.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 1000 })
+    let _ = first.next_parcel(1000)
+    let second = restarted(mut first, plan, 1001)?
+    let now: u64 = 1001
+    for i in 1..=5u64 {
+        let .Some(p) = second.next_parcel(now) else { assert false; return }
+        assert second.delivered(p, Receipt { fault: "status 403", refused: true }, now) == (i == 5)
+        now += 300
+    }
+    assert second.next_parcel(now) is .None
+
+    second.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: now })
+    let .Some(p) = second.next_parcel(now) else { assert false; return }
+    assert !second.delivered(p, Receipt { fault: "timed out" }, now + 80_000)
+    let .Some(q) = second.next_parcel(now + 86_401) else { assert false; return }
+    assert second.delivered(q, Receipt { fault: "timed out" }, now + 86_401)
+}
+
+test "a channel that is removed takes its alerts and tests with it" {
+    let w = World.new(Plan { monitors: [web("NAS")], channels: [phone()] }, [], 1000)
+    w.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 1000 })
+    assert w.ask_test("phone", 1000)
+    w.apply(Plan { monitors: [web("NAS")] }, 1000)
+    assert w.next_test() is .None && w.next_parcel(1000) is .None && w.snapshot(1000).tests.is_empty()
+}
+
+test "news is saved within seconds and a failed save is tried again" {
+    let w = world_of([web("NAS", "", 0)])
+    assert w.save_text(6_000, 1000, false) is .None
+    let _ = w.settle(0, bad(), 6_000, 1000)
+    assert w.save_text(6_000, 1000, false) is .Some(_)
+    w.save_again()
+    assert w.save_text(65_000, 1059, false) is .None
+    assert w.save_text(66_000, 1060, false) is .Some(_)
+    assert w.save_text(300_000, 1294, false) is .None
+    assert w.save_text(366_000, 1360, false) is .Some(_)
+}
+
+test "one change of settings is made at a time" {
+    let w = world_of([web("NAS")])
+    assert w.begin_change(0) && !w.begin_change(0)
+    w.set_settings(Settings { revision: 1 })
+    w.end_change()
+    assert !w.begin_change(0) && w.begin_change(1)
 }

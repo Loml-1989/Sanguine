@@ -160,6 +160,8 @@ pub struct ConfigError {
 }
 
 priv const MIN_TOKEN: u64 = 16
+/// Nothing slows down guessing, so a password has to be too long to guess.
+priv const MIN_PASSWORD: u64 = 12
 priv const MAX_MONITORS: u64 = 500
 priv const MAX_CHANNELS: u64 = 20
 priv const MAX_TEXT: u64 = 2000
@@ -241,7 +243,7 @@ priv fn secret_of(table: toml.Value, key: str, place: str) -> str needs { std.sy
 }
 
 /// The table called `key`, or an empty one.
-priv fn section_of(doc: toml.Value, key: str) -> toml.Value fails { ConfigError } {
+priv fn section_of(doc: toml.Value, key: str) -> toml.Value {
     match doc.get(key) {
         .None => toml.Value.Table([]),
         .Some(value) => value.clone(),
@@ -358,12 +360,17 @@ priv fn within(value: u64, low: u64, high: u64, what: str, place: str) -> u64 fa
     value
 }
 
+/// Whether `b` stands for itself in the path of a URL, where push tokens go.
+priv fn is_url_safe(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
 /// Checks what `f` says and answers the monitor it describes.
 pub fn monitor_from(f: MonitorForm, locked: bool) -> Monitor fails { ConfigError } {
     let name = f.name.trim()
     if name.is_empty() { fail wrong("a monitor needs a name") }
     let place = "monitor \"$name\""
-    for text in [f.id, name, f.group, f.url, f.host, f.status, f.keyword, f.token, f.depends_on] {
+    for text in [f.id.clone(), name.clone(), f.group.clone(), f.url.clone(), f.host.clone(), f.status.clone(), f.keyword.clone(), f.token.clone(), f.depends_on.clone()] {
         if text.len() > MAX_TEXT { fail wrong("$place has a setting that is far too long") }
     }
     let m = Monitor { id: slug(if f.id.is_empty() { name } else { f.id }), name: name.clone(), group: f.group.trim(), locked }
@@ -371,7 +378,8 @@ pub fn monitor_from(f: MonitorForm, locked: bool) -> Monitor fails { ConfigError
     m.interval_s = within(f.interval, 5, 604_800, "the seconds between checks (`interval`)", place)?
     m.timeout_ms = within(f.timeout, 1, 120, "the seconds to wait (`timeout`)", place)? * 1000
     m.retries = within(f.retries, 0, 20, "the failures to forgive (`retries`)", place)?
-    m.depends_on = f.depends_on.clone()
+    m.depends_on = slug(f.depends_on)
+    if m.depends_on.is_empty() && !f.depends_on.trim().is_empty() { fail wrong("$place: `depends_on` must be the id of a monitor") }
 
     match f.kind {
         "http" => {
@@ -395,6 +403,9 @@ pub fn monitor_from(f: MonitorForm, locked: bool) -> Monitor fails { ConfigError
             if f.token.len() < MIN_TOKEN {
                 fail wrong("$place needs a `token` of at least $MIN_TOKEN characters; `openssl rand -hex 16` makes one")
             }
+            for b in std.bytes.of_str(f.token) {
+                if !is_url_safe(b) { fail wrong("$place has a token with a character other than letters, digits, - and _") }
+            }
             m.token = f.token.clone()
             m.grace_s = within(f.grace, 0, 604_800, "the seconds it may be late (`grace`)", place)?
         },
@@ -403,9 +414,15 @@ pub fn monitor_from(f: MonitorForm, locked: bool) -> Monitor fails { ConfigError
     m
 }
 
+/// The name `f` goes by.
+priv fn channel_name(f: ChannelForm) -> str { if f.name.trim().is_empty() { f.kind.clone() } else { f.name.trim() } }
+
+/// The `id` of the channel `f` describes.
+pub fn channel_id(f: ChannelForm) -> str { slug(if f.id.is_empty() { channel_name(f) } else { f.id }) }
+
 /// Checks what `f` says and answers the channel it describes.
 pub fn channel_from(f: ChannelForm) -> Channel fails { ConfigError } {
-    let name = if f.name.trim().is_empty() { f.kind.clone() } else { f.name.trim() }
+    let name = channel_name(f)
     let place = "notification channel \"$name\""
     let kind = match f.kind {
         "ntfy" => ChannelKind.Ntfy,
@@ -416,7 +433,7 @@ pub fn channel_from(f: ChannelForm) -> Channel fails { ConfigError } {
         fail wrong("$place has a setting that is far too long")
     }
     check_url(f.url, place)?
-    let id = slug(if f.id.is_empty() { name } else { f.id })
+    let id = channel_id(f)
     if id.is_empty() { fail wrong("$place needs a name with a letter from a to z or a digit in it") }
     for b in std.bytes.of_str(f.token) {
         if b < '!' || b > '~' { fail wrong("$place has a token with a space or an unusual character in it") }
@@ -450,18 +467,25 @@ pub fn plan_of(config: Config, settings: Settings) -> Plan fails { ConfigError }
     plan
 }
 
-/// `next` ready to be saved: every form has an `id`, so that a later change of name keeps its
-/// history, and every token it says to keep is filled in from `now`.
-pub fn completed(next: Settings, now: Settings) -> Settings {
+/// `next` ready to be saved: every form has the `id` it goes by, so that a later change of name keeps
+/// its history, and every token it says to keep is filled in from `now`.
+///
+/// A token is kept only for the address it was given for. Otherwise whoever can change settings
+/// could have it sent to an address of their own.
+pub fn completed(next: Settings, now: Settings) -> Settings fails { ConfigError } {
     let out = next.clone()
     for i in 0..out.monitors.len() {
-        if out.monitors[i].id.is_empty() { out.monitors[i].id = slug(out.monitors[i].name) }
+        out.monitors[i].id = slug(if out.monitors[i].id.is_empty() { out.monitors[i].name } else { out.monitors[i].id })
+        out.monitors[i].depends_on = slug(out.monitors[i].depends_on)
     }
     for i in 0..out.channels.len() {
-        if out.channels[i].id.is_empty() { out.channels[i].id = slug(out.channels[i].name) }
+        out.channels[i].id = channel_id(out.channels[i])
         if out.channels[i].token.is_empty() && out.channels[i].has_token {
             for old in now.channels {
-                if old.id == out.channels[i].id { out.channels[i].token = old.token.clone() }
+                if old.id == out.channels[i].id && old.url == out.channels[i].url { out.channels[i].token = old.token.clone() }
+            }
+            if out.channels[i].token.is_empty() {
+                fail wrong("notification channel \"${out.channels[i].name}\" needs its access token typed in again, because its address is new here")
             }
         }
         out.channels[i].has_token = !out.channels[i].token.is_empty()
@@ -521,9 +545,9 @@ pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { ConfigErr
     }
     only_known(doc, ROOT_KEYS, "the settings file")?
 
-    let server = section_of(doc, "server")?
+    let server = section_of(doc, "server")
     only_known(server, SERVER_KEYS, "[server]")?
-    let storage = section_of(doc, "storage")?
+    let storage = section_of(doc, "storage")
     only_known(storage, STORAGE_KEYS, "[storage]")?
 
     let config = Config {
@@ -537,6 +561,11 @@ pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { ConfigErr
         password: secret_of(server, "password", "[server]")?,
         data_dir: text_of(storage, "dir", "data", "[storage]")?,
         save_every_s: number_of(storage, "save_every", 300, 5, 3600, "[storage]")?,
+    }
+
+    if config.username.is_empty() || config.username.contains(":") { fail wrong("[server]: `username` can't be empty or contain a colon") }
+    if !config.password.is_empty() && config.password.trim().len() < MIN_PASSWORD {
+        fail wrong("[server]: the password must have at least $MIN_PASSWORD characters; `openssl rand -base64 18` makes one")
     }
 
     let monitors = list_of(doc, "monitor")?

@@ -59,6 +59,11 @@ pub struct History {
     pub paused: bool = false,
     /// No alerts until then.
     pub muted_until: u64 = 0,
+    /// Whether the people alerted know about the current outage.
+    pub told: bool = false,
+    /// When the last push arrived; until one does, when the wait for it began.
+    pub beat_s: u64 = 0,
+    pub beaten: bool = false,
 }
 
 /// The state file.
@@ -67,6 +72,33 @@ pub struct Saved {
     pub version: u64,
     pub saved_at: u64,
     pub monitors: Vec<History>,
+    /// Alerts that have not arrived yet.
+    pub outbox: Vec<Delivery> = [],
+}
+
+/// One alert on its way to one channel.
+@derive(std.Json, Eq, Show)
+pub struct Delivery {
+    pub channel: str,
+    pub notice: Notice,
+    /// How often it has been tried.
+    pub tries: u64 = 0,
+    /// When to try next, in Unix seconds.
+    pub next_s: u64 = 0,
+}
+
+/// A delivery for a sender to carry out.
+pub struct Parcel {
+    pub channel: Channel,
+    pub notice: Notice,
+}
+
+/// How sending an alert ended.
+pub struct Receipt {
+    /// What went wrong; empty if it arrived.
+    pub fault: str = "",
+    /// Whether the other side understood the alert and refused it, so that trying for long is no use.
+    pub refused: bool = false,
 }
 
 pub const SAVED_VERSION: u64 = 1
@@ -79,9 +111,20 @@ priv const DAY_S: u64 = 86_400
 priv const CONFIRM_S: u64 = 10
 /// How often to look whether a push is late.
 priv const PUSH_LOOK_S: u64 = 15
+/// How soon a change of health, an alert or a pause is on disk.
+priv const SAVE_NEWS_S: u64 = 5
+/// How soon a push is on disk, and a save that failed is tried again.
+priv const SAVE_BEAT_S: u64 = 60
+/// How long an alert is tried before it is given up.
+priv const DELIVER_FOR_S: u64 = 86_400
+/// The longest wait between two tries.
+priv const DELIVER_WAIT_S: u64 = 300
+/// How often an alert is tried that the other side refuses.
+priv const REFUSED_TRIES: u64 = 5
+priv const KEEP_OUTBOX: u64 = 1000
 
 /// A change worth telling someone about.
-@derive(Eq, Show)
+@derive(std.Json, Eq, Show)
 pub struct Notice {
     pub id: str,
     pub name: str,
@@ -101,19 +144,18 @@ pub struct Track {
     priv fails: u64 = 0,
     /// When the current row of failures began.
     priv failing_since: u64 = 0,
-    /// When the last check finished.
-    priv checked_s: u64 = 0,
+    /// The same moment on the monotonic clock, for comparing with `checked_ms`.
+    priv failing_ms: u64 = 0,
+    /// When the last check finished, on the monotonic clock.
+    priv checked_ms: u64 = 0,
     /// When to check next, on the monotonic clock.
     priv due_ms: u64 = 0,
     /// Whether a worker is checking it now.
     priv busy: bool = false,
-    /// When the last push arrived; until one does, when the program started.
-    priv beat_s: u64,
-    priv beaten: bool = false,
+    /// Whether somebody asked for a check while one was running.
+    priv again: bool = false,
     priv last_ms: u64 = 0,
     priv reason: str = "",
-    /// Whether the people alerted know about the current outage.
-    priv told: bool = false,
     /// Changes with the monitor's settings, so that a check begun under the old ones is dropped.
     priv epoch: u64 = 0,
 }
@@ -151,6 +193,17 @@ pub struct World {
     priv saved_ms: u64 = 0,
     priv epochs: u64 = 0,
     priv tests: Vec<TestResult> = [],
+    priv outbox: Vec<Delivery> = [],
+    /// The channels something is being sent through now.
+    priv sending: Vec<str> = [],
+    /// The dashboard's own settings, which `plan` was made from.
+    priv settings: Settings = Settings {},
+    /// Whether a change of settings is being checked and saved.
+    priv changing: bool = false,
+    /// What happened since the last save.
+    priv news: bool = false,
+    priv beats: bool = false,
+    priv save_failed: bool = false,
 }
 
 /// What the dashboard shows of one monitor. It leaves out tokens, and addresses unless the settings
@@ -236,13 +289,16 @@ priv fn History.count(mut h: History, outcome: Outcome, now_s: u64) {
 /// sooner and leaves no trace, so a lost packet isn't an outage.
 priv fn Track.record(mut t: Track, outcome: Outcome, now_ms: u64, now_s: u64) -> bool {
     t.busy = false
-    t.checked_s = now_s
+    t.checked_ms = now_ms
     t.last_ms = outcome.ms
     let was = t.history.health
     if outcome.ok {
         t.fails = 0
     } else {
-        if t.fails == 0 { t.failing_since = now_s }
+        if t.fails == 0 {
+            t.failing_since = now_s
+            t.failing_ms = now_ms
+        }
         t.fails += 1
         // A late push has already had its grace.
         let forgiven = if t.monitor.kind is .Push { 0 } else { t.monitor.retries }
@@ -275,11 +331,11 @@ priv fn Track.record(mut t: Track, outcome: Outcome, now_ms: u64, now_s: u64) ->
 
 /// Whether a push monitor is late, or `None` before its first push is due.
 priv fn Track.judge_push(t: Track, now_s: u64) -> Option<Outcome> {
-    let quiet_s = now_s.saturating_sub(t.beat_s)
+    let quiet_s = now_s.saturating_sub(t.history.beat_s)
     if quiet_s > t.monitor.interval_s + t.monitor.grace_s {
         return .Some(Outcome { ok: false, reason: "no report for ${span_text(quiet_s)}" })
     }
-    if t.beaten { .Some(Outcome { ok: true }) } else { .None }
+    if t.history.beaten { .Some(Outcome { ok: true }) } else { .None }
 }
 
 /// `seconds` as people say it, such as `3 min` or `2 h 5 min`.
@@ -297,17 +353,31 @@ priv fn Track.fresh(m: Monitor, saved: [History], epoch: u64, now_s: u64) -> Tra
     for old in saved {
         if old.id == m.id { history = old.clone() }
     }
-    // An outage that was already open has been reported.
-    let told = history.health == Health.Down
+    // A clock that was set back must not keep a push from ever being late.
+    if history.beat_s == 0 || history.beat_s > now_s { history.beat_s = now_s }
     let open = history.outages.len()
-    let reason = if told && open > 0 { history.outages[open - 1].reason.clone() } else { "" }
-    Track { monitor: m.clone(), history: move history, beat_s: now_s, told, reason: move reason, epoch }
+    let reason = if history.health == Health.Down && open > 0 { history.outages[open - 1].reason.clone() } else { "" }
+    Track { monitor: m.clone(), history: move history, reason: move reason, epoch }
 }
 
 /// The state at startup: `saved` history for the monitors that still exist, and none for new ones.
 pub fn World.new(move plan: Plan, saved: [History], now_s: u64) -> World {
     let tracks = [Track.fresh(m, saved, 0, now_s) for m in plan.monitors]
     World { plan: move plan, tracks: move tracks }
+}
+
+/// Takes up the alerts that had not arrived when the program stopped.
+pub fn World.resume_outbox(mut w: World, outbox: [Delivery]) {
+    for d in outbox {
+        if w.channel_of(d.channel) is .Some(_) { w.outbox.push(d.clone()) }
+    }
+}
+
+priv fn World.channel_of(w: World, id: str) -> Option<Channel> {
+    for c in w.plan.channels {
+        if c.id == id { return .Some(c.clone()) }
+    }
+    .None
 }
 
 /// Changes to `plan` without a restart. A monitor keeps its history for as long as its `id` stays,
@@ -322,6 +392,11 @@ pub fn World.apply(mut w: World, move plan: Plan, now_s: u64) {
             let same = old.monitor == m
             track = old.clone()
             if !same {
+                // A job that has only just become one owes no report yet.
+                if m.kind != old.monitor.kind {
+                    track.history.beat_s = now_s
+                    track.history.beaten = false
+                }
                 track.monitor = m.clone()
                 track.epoch = w.epochs
                 track.busy = false
@@ -333,7 +408,25 @@ pub fn World.apply(mut w: World, move plan: Plan, now_s: u64) {
     }
     w.tracks = move tracks
     w.plan = move plan
+    w.news = true
+    let ids = [c.id.clone() for c in w.plan.channels]
+    w.outbox.retain({ d => ids.contains(d.channel) })
+    w.tests.retain({ t => ids.contains(t.channel) })
 }
+
+pub fn World.settings(w: World) -> Settings { w.settings.clone() }
+
+pub fn World.set_settings(mut w: World, move settings: Settings) { w.settings = move settings }
+
+/// Reserves the settings for one change made to `revision`. Answers whether nobody else is at it and
+/// that revision is still the current one. [[World.end_change]] lets the next change in.
+pub fn World.begin_change(mut w: World, revision: u64) -> bool {
+    if w.changing || w.settings.revision != revision { return false }
+    w.changing = true
+    true
+}
+
+pub fn World.end_change(mut w: World) { w.changing = false }
 
 priv fn World.index_of(w: World, id: str) -> Option<u64> {
     for i in 0..w.tracks.len() {
@@ -346,17 +439,21 @@ priv fn World.index_of(w: World, id: str) -> Option<u64> {
 pub fn World.act(mut w: World, id: str, action: Action, now_s: u64) -> bool {
     let .Some(index) = w.index_of(id) else { return false }
     match action {
-        .CheckNow => w.tracks[index].due_ms = 0,
+        .CheckNow => {
+            w.tracks[index].due_ms = 0
+            w.tracks[index].again = w.tracks[index].busy
+        },
         .Pause => w.tracks[index].history.paused = true,
         .Resume => {
             w.tracks[index].history.paused = false
             w.tracks[index].fails = 0
             w.tracks[index].due_ms = 0
             // The time it was paused isn't silence from the service.
-            w.tracks[index].beat_s = now_s
+            w.tracks[index].history.beat_s = now_s
         },
         .MuteUntil(at) => w.tracks[index].history.muted_until = at,
     }
+    w.news = true
     true
 }
 
@@ -364,14 +461,65 @@ pub fn World.act(mut w: World, id: str, action: Action, now_s: u64) -> bool {
 pub fn World.finish(mut w: World, job: Job, outcome: Outcome, now_ms: u64, now_s: u64) -> Option<Notice> {
     let .Some(index) = w.index_of(job.id) else { return .None }
     if w.tracks[index].epoch != job.epoch { return .None }
+    let again = w.tracks[index].again
+    w.tracks[index].again = false
     if w.tracks[index].history.paused {
         w.tracks[index].busy = false
         return .None
     }
-    w.settle(index, outcome, now_ms, now_s)
+    let notice = w.settle(index, outcome, now_ms, now_s)
+    if again { w.tracks[index].due_ms = 0 }
+    notice
 }
 
-pub fn World.channels(w: World) -> Vec<Channel> { w.plan.channels.clone() }
+/// Puts `n` in the outbox once for every channel.
+pub fn World.post(mut w: World, n: Notice) {
+    for c in w.plan.channels { w.outbox.push(Delivery { channel: c.id.clone(), notice: n.clone() }) }
+    keep_last(mut w.outbox, KEEP_OUTBOX)
+    w.news = true
+}
+
+/// The next alert to send, if one is due. A channel gets its alerts one at a time and in order, so
+/// one that is out of reach holds up nobody else's. [[World.delivered]] says how it went.
+pub fn World.next_parcel(mut w: World, now_s: u64) -> Option<Parcel> {
+    let seen: Vec<str> = w.sending.clone()
+    for i in 0..w.outbox.len() {
+        let id = w.outbox[i].channel.clone()
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        let next_s = w.outbox[i].next_s
+        // A wait longer than any there is means that the clock was set back.
+        if next_s > now_s && next_s - now_s <= DELIVER_WAIT_S { continue }
+        let .Some(channel) = w.channel_of(id) else { continue }
+        w.sending.push(move id)
+        return .Some(Parcel { channel: move channel, notice: w.outbox[i].notice.clone() })
+    }
+    .None
+}
+
+/// Records how sending `p` went. Answers whether the alert was given up.
+pub fn World.delivered(mut w: World, p: Parcel, receipt: Receipt, now_s: u64) -> bool {
+    w.sending.retain({ id => id != p.channel.id })
+    let place: Option<u64> = .None
+    for i in 0..w.outbox.len() {
+        if place is .None && w.outbox[i].channel == p.channel.id && w.outbox[i].notice == p.notice { place = .Some(i) }
+    }
+    let .Some(at) = place else { return false }
+    w.news = true
+    w.outbox[at].tries += 1
+    let tries = w.outbox[at].tries
+    let late = now_s.saturating_sub(p.notice.at) > DELIVER_FOR_S
+    let hopeless = late || (receipt.refused && tries >= REFUSED_TRIES)
+    if receipt.fault.is_empty() || hopeless {
+        let _ = try w.outbox.remove(at)
+        return !receipt.fault.is_empty()
+    }
+    // 2, 4, 8 seconds and so on.
+    let wait_s: u64 = 1
+    for _ in 0..std.num.min(tries, 9) { wait_s *= 2 }
+    w.outbox[at].next_s = now_s + std.num.min(wait_s, DELIVER_WAIT_S)
+    false
+}
 
 /// Asks the workers to send a test alert to the channel called `id`. Answers whether there is one.
 pub fn World.ask_test(mut w: World, id: str, now_s: u64) -> bool {
@@ -390,10 +538,10 @@ pub fn World.ask_test(mut w: World, id: str, now_s: u64) -> bool {
 pub fn World.next_test(mut w: World) -> Option<Channel> {
     for i in 0..w.tests.len() {
         if w.tests[i].at != 0 || !w.tests[i].fault.is_empty() { continue }
+        // `apply` drops the tests of channels that are gone, so this finds one.
+        let .Some(channel) = w.channel_of(w.tests[i].channel) else { continue }
         w.tests[i].fault = "still being sent"
-        for c in w.plan.channels {
-            if c.id == w.tests[i].channel { return .Some(c.clone()) }
-        }
+        return .Some(channel)
     }
     .None
 }
@@ -439,7 +587,7 @@ pub fn World.claim(mut w: World, now_ms: u64, now_s: u64, mut notices: Vec<Notic
 /// itself failing, or hasn't been checked since the trouble began, is given a check first, and this
 /// monitor is asked again soon after.
 priv fn World.waits_for_parent(mut w: World, index: u64, now_ms: u64) -> bool {
-    let since = w.tracks[index].failing_since
+    let since = w.tracks[index].failing_ms
     let next = w.tracks[index].monitor.depends_on.clone()
     let unsure = false
     // `depends_on` can't loop: `check_links` refuses settings where it does.
@@ -453,7 +601,7 @@ priv fn World.waits_for_parent(mut w: World, index: u64, now_ms: u64) -> bool {
             if w.tracks[i].history.health == Health.Down { return true }
             if w.tracks[i].fails > 0 {
                 unsure = true
-            } else if w.tracks[i].checked_s < since && w.tracks[i].monitor.kind != Kind.Push {
+            } else if w.tracks[i].checked_ms <= since && w.tracks[i].monitor.kind != Kind.Push {
                 w.tracks[i].due_ms = 0
                 unsure = true
             }
@@ -471,16 +619,18 @@ priv fn World.waits_for_parent(mut w: World, index: u64, now_ms: u64) -> bool {
 pub fn World.settle(mut w: World, index: u64, outcome: Outcome, now_ms: u64, now_s: u64) -> Option<Notice> {
     let changed = w.tracks[index].record(outcome, now_ms, now_s)
     let health = w.tracks[index].history.health
-    let told = w.tracks[index].told
+    let told = w.tracks[index].history.told
+    if changed { w.news = true }
     let muted = w.tracks[index].history.muted_until > now_s
     if health == Health.Down && !told {
         if muted { return .None }
         if w.waits_for_parent(index, now_ms) { return .None }
-        w.tracks[index].told = true
+        w.tracks[index].history.told = true
+        w.news = true
         return .Some(w.notice(index, false, 0, now_s))
     }
     if changed && health == Health.Up {
-        w.tracks[index].told = false
+        w.tracks[index].history.told = false
         let lasted = now_s.saturating_sub(w.tracks[index].failing_since_or(now_s))
         // Nobody heard that it was down, so nobody needs to hear that it's back.
         if told && !muted { return .Some(w.notice(index, true, lasted, now_s)) }
@@ -508,8 +658,9 @@ pub fn World.beat(mut w: World, token: str, now_s: u64) -> bool {
         if m.kind is .Push && std.crypto.ct_eq(token, m.token) { found = .Some(i) }
     }
     let .Some(index) = found else { return false }
-    w.tracks[index].beat_s = now_s
-    w.tracks[index].beaten = true
+    w.tracks[index].history.beat_s = now_s
+    w.tracks[index].history.beaten = true
+    w.beats = true
     w.tracks[index].due_ms = 0
     true
 }
@@ -564,10 +715,20 @@ pub fn World.snapshot(w: World, now_s: u64) -> Snapshot {
     shot
 }
 
-/// The state file's text when it's time to save, or at once when `force` is set.
+/// The state file's text when it's time to save, or at once when `force` is set. News and pushes
+/// don't wait for `save_every`: losing them would repeat an alert, miss one or call a job late.
 pub fn World.save_text(mut w: World, now_ms: u64, now_s: u64, force: bool) -> Option<str> {
-    if !force && now_ms.saturating_sub(w.saved_ms) < w.plan.save_every_s * 1000 { return .None }
+    let wait_s = w.plan.save_every_s
+    if w.beats || w.save_failed { wait_s = std.num.min(wait_s, SAVE_BEAT_S) }
+    if w.news && !w.save_failed { wait_s = std.num.min(wait_s, SAVE_NEWS_S) }
+    if !force && now_ms.saturating_sub(w.saved_ms) < wait_s * 1000 { return .None }
     w.saved_ms = now_ms
+    w.news = false
+    w.beats = false
+    w.save_failed = false
     let monitors = [t.history.clone() for t in w.tracks]
-    .Some(std.json.encode(Saved { version: SAVED_VERSION, saved_at: now_s, monitors: move monitors }))
+    .Some(std.json.encode(Saved { version: SAVED_VERSION, saved_at: now_s, monitors: move monitors, outbox: w.outbox.clone() }))
 }
+
+/// Says that the last text could not be written, so that the next try comes soon.
+pub fn World.save_again(mut w: World) { w.save_failed = true }

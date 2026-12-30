@@ -14,8 +14,9 @@ priv struct WebhookBody {
     at: u64,
 }
 
-priv const TRIES: u64 = 3
 priv const SEND_LIMIT_MS: u64 = 10_000
+/// How late an alert has to be to say so.
+priv const LATE_S: u64 = 120
 
 priv fn Notice.heading(n: Notice) -> str {
     if n.id.is_empty() { return "Test alert" }
@@ -29,18 +30,18 @@ pub fn Notice.sentence(n: Notice) -> str {
     "${n.name} is down: ${n.reason}"
 }
 
-priv fn channel_request(c: Channel, n: Notice) -> http.ClientRequest fails { http.InvalidHeader } {
+priv fn channel_request(c: Channel, n: Notice, words: str) -> http.ClientRequest fails { http.InvalidHeader } {
     let blank = http.ClientRequest.post(c.url)
         .with_timeout(http.ClientTimeout { total_ms: SEND_LIMIT_MS })
         .with_max_response_bytes(65_536)
     let filled = match c.kind {
-        .Ntfy => blank.with_text_body(n.sentence())
+        .Ntfy => blank.with_text_body(words.clone())
             .with_header("Title", n.heading())?
             .with_header("Priority", if n.up { "default" } else { "high" })?
             .with_header("Tags", if n.up { "white_check_mark" } else { "drop_of_blood" })?,
         .Webhook => blank.with_json(WebhookBody {
             title: n.heading(),
-            message: n.sentence(),
+            message: words.clone(),
             monitor: n.id.clone(),
             status: if n.up { "up" } else { "down" },
             reason: n.reason.clone(),
@@ -52,32 +53,32 @@ priv fn channel_request(c: Channel, n: Notice) -> http.ClientRequest fails { htt
     filled.with_bearer(c.bearer)?
 }
 
-/// Sends `n` through `c` once. Answers what went wrong, or nothing.
-priv fn send_once(c: Channel, n: Notice) -> str needs { http.Client } {
-    let ask = channel_request(c, n) catch { _ => return "its token can't be sent as a header" }
-    let answer = http.Client.execute(ask) catch {
-        http.ClientError.Request { kind, .. } => return request_fault(kind),
-        http.ClientError.Response { .. } => return "the answer was not valid",
+/// What `n` says when it is sent at `now_s`.
+pub fn sentence_at(n: Notice, now_s: u64) -> str {
+    let late_s = now_s.saturating_sub(n.at)
+    if late_s < LATE_S { n.sentence() } else { "${n.sentence()} (this alert is ${span_text(late_s)} late)" }
+}
+
+/// Sends `n` through `c` once.
+///
+/// An alert that arrives late says so, because what it tells may be over.
+pub fn send_once(c: Channel, n: Notice, now_s: u64) -> Receipt needs { http.Client } {
+    let words = sentence_at(n, now_s)
+    let ask = channel_request(c, n, words) catch {
+        _ => return Receipt { fault: "its token can't be sent as a header", refused: true },
     }
-    if answer.is_ok() { "" } else { "it answered with status ${answer.status}" }
+    let answer = http.Client.execute(ask) catch {
+        http.ClientError.Request { kind, .. } => return Receipt { fault: request_fault(kind) },
+        http.ClientError.Response { .. } => return Receipt { fault: "the answer was not valid" },
+    }
+    if answer.is_ok() { return Receipt {} }
+    let code = answer.status
+    // Too early, too many and too slow pass by themselves. Other answers from 400 to 499 don't.
+    let refused = code >= 400 && code < 500 && code != 408 && code != 425 && code != 429
+    Receipt { fault: "it answered with status $code", refused }
 }
 
 /// Sends a test alert through `c`. Answers what went wrong, or nothing.
 pub fn send_test(c: Channel, now_s: u64) -> str needs { http.Client } {
-    send_once(c, Notice { id: "", name: "Test alert", up: true, reason: "", down_s: 0, at: now_s })
-}
-
-/// Sends `n` to every channel, trying each up to three times. A channel that stays broken is
-/// logged and doesn't hold up the others.
-pub fn announce(channels: [Channel], n: Notice) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
-    log_line(n.sentence())
-    for i in 0..channels.len() {
-        let fault = ""
-        for attempt in 0..TRIES {
-            if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(2)) }
-            fault = send_once(channels[i], n)
-            if fault.is_empty() { break }
-        }
-        if !fault.is_empty() { log_line("could not send to ${channels[i].name}: $fault") }
-    }
+    send_once(c, Notice { id: "", name: "Test alert", up: true, reason: "", down_s: 0, at: now_s }, now_s).fault
 }

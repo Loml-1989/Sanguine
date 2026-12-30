@@ -8,7 +8,7 @@ priv const DEFAULT_FILE: str = "sanguine.toml"
 priv struct Cli {
     @cli.Command(last_wins: true, default: "sanguine.toml", value_name: "FILE", help: "the settings file")
     config: str,
-    @cli.Command(help: "check the settings file and stop")
+    @cli.Command(help: "check the settings and stop")
     check: bool,
     @cli.Command(help: "ask a running sanguine whether it works and stop, for container health checks")
     healthcheck: bool,
@@ -44,15 +44,25 @@ priv fn read_config(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails
     }
 }
 
+/// The dashboard's settings and everything to do, from them and the settings file together.
+priv fn read_plan(config: Config) -> (Settings, Plan) needs { std.sys.Fs } fails { Stop } {
+    let settings = load_settings(config.data_dir, Settings { show_targets: config.show_targets }) catch {
+        StoreError { message } => fail Stop { message },
+    }
+    let plan = plan_of(config, settings) catch { ConfigError { message } => fail Stop { message } }
+    (settings, plan)
+}
+
+/// How many alerts may be on their way at once.
+priv const SENDERS: u64 = 4
+
 /// Runs checks until `stop` is set. Several of these run side by side and share the work.
-pub fn work(stop: std.sync.Atomic<bool>, dir: str)
-    needs { Registry, http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+priv fn work(stop: std.sync.Atomic<bool>)
+    needs { Registry, Pages, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Stdio }
 {
     while !stop.load(std.sync.Ordering.Acquire) {
         let todo = Registry.claim(now_ms(), wall_s())
-        for notice in todo.notices { announce(Registry.channels(), notice) }
-        if todo.test is .Some(channel) { Registry.tested(channel.id, send_test(channel, wall_s()), wall_s()) }
-        if Registry.save_text(now_ms(), wall_s(), false) is .Some(text) { save_history(dir, text) }
+        for notice in todo.notices { log_line(notice.sentence()) }
         let .Some(job) = todo.job else {
             std.sys.Clock.sleep(std.time.millis(250))
             continue
@@ -60,20 +70,54 @@ pub fn work(stop: std.sync.Atomic<bool>, dir: str)
         let outcome = probe(job.monitor)
         // Stopping cuts checks short, which says nothing about the services.
         if stop.load(std.sync.Ordering.Acquire) { return }
-        if Registry.finish(job, outcome, now_ms(), wall_s()) is .Some(notice) { announce(Registry.channels(), notice) }
+        if Registry.finish(job, outcome, now_ms(), wall_s()) is .Some(notice) { log_line(notice.sentence()) }
+    }
+}
+
+/// Sends alerts until `stop` is set, apart from the checks: a channel that is out of reach must not
+/// keep the services from being watched.
+priv fn send_alerts(stop: std.sync.Atomic<bool>) needs { Registry, http.Client, std.sys.Clock, std.sys.Stdio } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        if Registry.next_test() is .Some(channel) {
+            Registry.tested(channel.id, send_test(channel, wall_s()), wall_s())
+            continue
+        }
+        let .Some(parcel) = Registry.next_parcel(wall_s()) else {
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        let receipt = send_once(parcel.channel, parcel.notice, wall_s())
+        // An alert that was cut short stays in the outbox for the next start.
+        if stop.load(std.sync.Ordering.Acquire) && !receipt.fault.is_empty() { return }
+        let given_up = Registry.delivered(parcel, receipt, wall_s())
+        if !receipt.fault.is_empty() {
+            log_line("could not send to ${parcel.channel.name}: ${receipt.fault}${if given_up { "; gave up on this alert" } else { "" }}")
+        }
+    }
+}
+
+/// Saves the history whenever it is time to, until `stop` is set. Only one of these runs, so an older
+/// text can't replace a newer one.
+priv fn keep_saving(stop: std.sync.Atomic<bool>, dir: str) needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    while !stop.load(std.sync.Ordering.Acquire) {
+        save_now(dir, false)
+        std.sys.Clock.sleep(std.time.millis(250))
+    }
+}
+
+priv fn save_now(dir: str, force: bool) needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if Registry.save_text(now_ms(), wall_s(), force) is .Some(text) {
+        if !save_history(dir, text) { Registry.save_again() }
     }
 }
 
 /// Watches and serves until Ctrl-C or a stop signal, then saves.
 priv fn run(config: Config) -> u8
-    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    needs { http.Client, Pages, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { Stop }
 {
     let saved = load_history(config.data_dir) catch { StoreError { message } => fail Stop { message } }
-    let settings = load_settings(config.data_dir, Settings { show_targets: config.show_targets }) catch {
-        StoreError { message } => fail Stop { message },
-    }
-    let plan = plan_of(config, settings) catch { ConfigError { message } => fail Stop { message } }
+    let (settings, plan) = read_plan(config)?
     // Watching for signals starts before any other thread does, so that none of them takes one.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "can't watch for signals: $e" } }
     defer signals.close() ?? ()
@@ -89,12 +133,15 @@ priv fn run(config: Config) -> u8
         log_line("note: anyone on your network can open the dashboard, because no password is set; it can't be used to change settings until one is")
     }
 
-    let world = World.new(move plan, saved.view_of(), wall_s())
+    let world = World.new(move plan, saved.monitors.view_of(), wall_s())
+    world.resume_outbox(saved.outbox.view_of())
     provide { Registry.Live(move world, move settings) } {
         let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
         let fault: str = scope {
             let watching = fork {
-                std.tasks.parallel_for(workers, { _ => work(stop, dir) })
+                std.tasks.parallel_for(workers + SENDERS + 1, { i =>
+                    if i == 0 { keep_saving(stop, dir) } else if i <= SENDERS { send_alerts(stop) } else { work(stop) }
+                })
             }
             let options = http.ServeOptions { max_conns: 256, config: http.Config { max_body: 1_048_576, idle_ms: 30_000 } }
             let why: str = provide { App.Dashboard(config.clone()) } {
@@ -107,11 +154,12 @@ priv fn run(config: Config) -> u8
                 }
             }
             stop.store(true, std.sync.Ordering.Release)
-            // Saved before the workers wind down: a slow check may outlast a container's patience.
-            if Registry.save_text(now_ms(), wall_s(), true) is .Some(text) { save_history(dir, text) }
+            // Saved before the workers wind down, too: a slow check may outlast a container's patience.
+            save_now(dir, true)
             watching.cancel()
             why
         }
+        save_now(dir, true)
         if !fault.is_empty() { fail Stop { message: move fault } }
     }
     log_line("stopped")
@@ -131,15 +179,17 @@ priv fn ask_health(config: Config) -> u8 needs { http.Client } {
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    // Services at home often speak plain HTTP on private addresses, which the client refuses by default.
+    // For alerts and the health check. Channels at home often speak plain HTTP on private addresses,
+    // which the client refuses by default.
     let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(policy) } {
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(policy), Pages.Live } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("sanguine", VERSION)? } catch { u => return cli.report(u) }
         try {
             let config = read_config(args.config)?
             if args.healthcheck { return ask_health(config) }
             if args.check {
-                std.sys.Stdio.eprintln("${args.config} is fine: ${config.monitors.len()} monitors, ${config.channels.len()} notification channels")
+                let (_, plan) = read_plan(config)?
+                std.sys.Stdio.eprintln("the settings are fine: ${plan.monitors.len()} monitors, ${plan.channels.len()} notification channels")
                 return 0
             }
             run(config)?

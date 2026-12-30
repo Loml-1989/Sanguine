@@ -12,10 +12,13 @@ pub struct StoreError {
 
 pub fn state_path(dir: str) -> str { std.path.join(dir, STATE_FILE) }
 
+/// What there is before anything has been saved.
+priv fn nothing_saved() -> Saved { Saved { version: SAVED_VERSION, saved_at: 0, monitors: [] } }
+
 /// Reads the saved history from `dir`, making the folder on the first run.
 ///
 /// A file that can't be understood is moved aside, not overwritten, and the history starts anew.
-pub fn load_history(dir: str) -> Vec<History> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { StoreError } {
+pub fn load_history(dir: str) -> Saved needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { StoreError } {
     let path = state_path(dir)
     let there = try {
         std.sys.Fs.make_dir_all(dir)?
@@ -23,14 +26,14 @@ pub fn load_history(dir: str) -> Vec<History> needs { std.sys.Fs, std.sys.Clock,
     } catch {
         e => fail StoreError { message: "can't use the data folder $dir: $e" },
     }
-    if !there { return [] }
+    if !there { return nothing_saved() }
 
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { kind, .. } => fail StoreError { message: "can't read $path: ${kind.message()}" },
         std.Malformed { .. } => "",
     }
     if (try std.json.decode<Saved>(text)) is .Ok(saved) {
-        if saved.version == SAVED_VERSION { return saved.monitors.clone() }
+        if saved.version == SAVED_VERSION { return saved.clone() }
         fail StoreError { message: "$path was written by another version of sanguine (format ${saved.version})" }
     }
 
@@ -39,14 +42,18 @@ pub fn load_history(dir: str) -> Vec<History> needs { std.sys.Fs, std.sys.Clock,
         e => fail StoreError { message: "$path is damaged and can't be moved aside: $e" },
     }
     log_line("$path was damaged; it is now $aside and the history starts anew")
-    []
+    nothing_saved()
 }
 
-/// Writes `text` as the saved history. A failure is logged and the next save tries again.
-pub fn save_history(dir: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// Writes `text` as the saved history. A failure is logged; answers whether there was none.
+pub fn save_history(dir: str, text: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     std.sys.write_text(state_path(dir), text) catch {
-        e => log_line("could not save the history: $e"),
+        e => {
+            log_line("could not save the history: $e")
+            return false
+        },
     }
+    true
 }
 
 /// The settings made on the dashboard, or `fallback` before there are any.
@@ -60,12 +67,24 @@ pub fn load_settings(dir: str, fallback: Settings) -> Settings needs { std.sys.F
         std.sys.IoError { kind, .. } => fail StoreError { message: "can't read $path: ${kind.message()}" },
         std.Malformed { .. } => fail StoreError { message: "$path is damaged; repair it, or move it away to start anew" },
     }
-    std.json.decode<Settings>(text) catch {
+    let settings = std.json.decode<Settings>(text) catch {
         e => fail StoreError { message: "$path is damaged ($e); repair it, or move it away to start anew" },
     }
+    if settings.version != 1 {
+        fail StoreError { message: "$path was written by another version of sanguine (format ${settings.version})" }
+    }
+    settings
 }
 
-/// Writes the dashboard's settings, which hold secrets: a new file is readable by its owner alone.
+/// Writes the dashboard's settings, which hold secrets: only its owner can read the file, even
+/// if the one it replaces was open to others.
 pub fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(std.path.join(dir, SETTINGS_FILE), std.json.encode(settings))?
+    let file = std.sys.AtomicFile.create(std.path.join(dir, SETTINGS_FILE), 0o600)?
+    file.write_all(std.json.encode(settings)) catch {
+        e => {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move file, std.os.SyncMode.Stable)?
 }

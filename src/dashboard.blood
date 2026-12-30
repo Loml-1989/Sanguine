@@ -53,6 +53,8 @@ pub fn login_for(username: str, password: str) -> str {
     "Basic ${std.enc.base64_str("$username:$password", std.enc.Base64.Standard)}"
 }
 
+priv fn login_of(config: Config) -> str { login_for(config.username, config.password) }
+
 /// Whether a route works without a password: health probes and pushes come from other programs.
 priv fn is_open(route: u32) -> bool { route == HEALTH || route == PUSH_GET || route == PUSH_POST }
 
@@ -112,20 +114,26 @@ priv fn settings_view(config: Config) -> SettingsView needs { Registry } {
     SettingsView {
         can_edit: why.is_empty(),
         settings: if why.is_empty() { without_tokens(all) } else { Settings { title: all.title.clone(), show_targets: all.show_targets } },
-        file_channels: [FileChannel { id: slug(f.name), name: f.name.clone(), kind: f.kind.clone() } for f in config.channels],
+        file_channels: [FileChannel { id: channel_id(f), name: f.name.clone(), kind: f.kind.clone() } for f in config.channels],
         why_not: move why,
     }
 }
 
-/// Checks, saves and starts using the settings in the request, or changes nothing.
+/// Checks, saves and starts using the settings in the request, or changes nothing. One change is made
+/// at a time, so what is on disk is always what is in use.
 priv fn change_settings(config: Config, req: http.Request) -> http.Response
     needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
 {
     let asked = req.json<Settings>() catch { http.Answered { .. } => return refuse(422, "these settings could not be read") }
-    let now = Registry.settings()
     if asked.version != 1 { return refuse(422, "these settings are from another version of sanguine") }
-    if asked.revision != now.revision { return refuse(409, "the settings were changed in another window; reload and try again") }
-    let next = completed(asked, now)
+    if !Registry.begin_change(asked.revision) { return refuse(409, "the settings were changed in another window; reload and try again") }
+    defer Registry.end_change()
+    make_change(config, asked)
+}
+
+priv fn make_change(config: Config, asked: Settings) -> http.Response needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = Registry.settings()
+    let next = completed(asked, now) catch { ConfigError { message } => return refuse(422, message) }
     next.revision = now.revision + 1
     let plan = plan_of(config, next) catch { ConfigError { message } => return refuse(422, message) }
     save_settings(config.data_dir, next) catch {
@@ -158,7 +166,7 @@ priv fn mute(id: str, minutes: str) -> http.Response needs { Registry, std.sys.C
 
 /// Serves the dashboard and carries out what is asked on it.
 pub layer App.Dashboard(move config: Config): http.App needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let login: str = login_for(config.username, config.password)
+    let login: str = login_of(config)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", PAGE)?

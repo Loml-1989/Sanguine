@@ -7,8 +7,27 @@ priv const MAX_ANSWER_BYTES: u64 = 1_048_576
 /// Many public sites refuse a client that doesn't say what it is.
 priv const USER_AGENT: str = "sanguine/$VERSION (uptime monitor)"
 
+/// Fetches pages for the checks.
+pub shareable service Pages {
+    /// Sends `ask` once and follows no redirect. Unless `inside` is set, a private address is refused
+    /// by the code that connects to it, so a name can't change what it stands for in between.
+    fn fetch(ask: http.ClientRequest, inside: bool) -> http.ClientResponse fails { http.ClientError }
+}
+
+/// Pages from the network. Services at home often speak plain HTTP, which the client refuses by
+/// default.
+pub layer Pages.Live: Pages
+    needs { http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    fn fetch(ask: http.ClientRequest, inside: bool) -> http.ClientResponse fails { http.ClientError } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: inside }) } {
+            http.Client.execute(ask)?
+        }
+    }
+}
+
 /// Runs the check of `m` once.
-pub fn probe(m: Monitor) -> Outcome needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock } {
+pub fn probe(m: Monitor) -> Outcome needs { Pages, http.HostLookup, std.sys.Net, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let reason = match m.kind {
         .Http => http_fault(m),
@@ -27,20 +46,27 @@ priv fn page_request(url: str, limit_ms: u64) -> http.ClientRequest fails { http
 }
 
 /// Whether `host` is on a private network, as routers and home servers are.
+///
+/// Its IPv4 addresses decide, since pages are fetched over IPv4: many a server at home has a public
+/// IPv6 address beside its private one. A host with both kinds of IPv4 address counts as public.
 priv fn is_inside(host: str) -> bool needs { http.HostLookup } {
-    // A name that can't be found fails the check itself, which says so.
-    let addrs = http.HostLookup.resolve(host) catch { _ => return false }
+    // A name that can't be found counts as public, the stricter of the two. Fetching from it fails
+    // and says why.
+    let addrs = (try http.HostLookup.resolve(host)).ok() ?? []
+    let inside = false
     for addr in addrs {
-        if http.is_private(addr) { return true }
+        if http.parse_ip(addr) is .Some(http.Ip.V6 { .. }) { continue }
+        if !http.is_private(addr) { return false }
+        inside = true
     }
-    false
+    inside
 }
 
 /// What is wrong with the answer to a `GET` of the monitor's URL, or nothing. The time limit covers
 /// every redirect together.
 ///
 /// A public site can't redirect the check into the home network, where a `GET` might do something.
-priv fn http_fault(m: Monitor) -> str needs { http.Client, http.HostLookup, std.sys.Clock } {
+priv fn http_fault(m: Monitor) -> str needs { Pages, http.HostLookup, std.sys.Clock } {
     let url = http.parse_url(m.target) catch { http.BadUrl { .. } => return "the URL is not valid" }
     let inside = is_inside(url.host)
     let start = std.sys.Clock.now()
@@ -49,11 +75,11 @@ priv fn http_fault(m: Monitor) -> str needs { http.Client, http.HostLookup, std.
         let spent_ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
         if spent_ms >= m.timeout_ms { return "timed out while following redirects" }
         let ask = page_request(http.url_text(url), m.timeout_ms - spent_ms) catch { _ => return "the request could not be made" }
-        let answer = http.Client.execute(ask) catch {
-            http.ClientError.Request { kind, .. } => return request_fault(kind),
+        let answer = Pages.fetch(ask, inside) catch {
+            http.ClientError.Request { kind, .. } => return if kind is .PrivateAddress && hops > 0 { "redirected to a private address" } else { request_fault(kind) },
             http.ClientError.Response { status, kind, .. } => return match kind {
                 // The service answered; the page is only longer than this program cares to read.
-                .BodyTooLarge { .. } => answer_fault(m, status.to_u64(), ""),
+                .BodyTooLarge { .. } => long_answer_fault(m, status.to_u64()),
                 _ => "the answer was not valid HTTP",
             },
         }
@@ -64,10 +90,16 @@ priv fn http_fault(m: Monitor) -> str needs { http.Client, http.HostLookup, std.
         if hops == m.redirects { return "redirected more than $hops times" }
         let next = http.resolve_location(url, place) catch { _ => return "sent a redirect to an address that is not valid" }
         if url.scheme is http.Scheme.Https && next.scheme is http.Scheme.Http { return "redirected to a page without encryption" }
-        if !inside && is_inside(next.host) { return "redirected to a private address" }
         url = move next
         hops += 1
     }
+}
+
+/// Judges an answer that was too long to read to its end.
+priv fn long_answer_fault(m: Monitor, status: u64) -> str {
+    let fault = answer_fault(Monitor { id: "", name: "", status_min: m.status_min, status_max: m.status_max }, status, "")
+    if fault.is_empty() && !m.keyword.is_empty() { return "the answer is too long to look for \"${m.keyword}\" in it" }
+    fault
 }
 
 /// Judges a whole answer by its status and the keyword.
@@ -95,18 +127,24 @@ priv fn request_fault(e: http.RequestError) -> str {
             _ => "the secure connection failed",
         },
         .InvalidUrl { .. } => "the URL is not valid",
+        .PrivateAddress { .. } => "the name led to a private address",
         .Cancelled => "the check was stopped",
         _ => "the connection broke",
     }
 }
 
-/// What stops a TCP connection to the monitor's port, or nothing.
-priv fn tcp_fault(m: Monitor) -> str needs { http.HostLookup, std.sys.Net } {
+/// What stops a TCP connection to the monitor's port, or nothing. The time limit covers all of the
+/// name's addresses together.
+priv fn tcp_fault(m: Monitor) -> str needs { http.HostLookup, std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
     let hosts = http.HostLookup.resolve(m.target) catch { _ => return "the name could not be found" }
     let addrs = std.sys.SocketAddr.from_dns(hosts, m.port) catch { _ => return "the name has no usable address" }
-    let limit = std.os.Timespec { sec: (m.timeout_ms / 1000).to_i64(), nsec: 0 }
     let fault = "the name has no address"
     for addr in addrs {
+        let spent_ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+        if spent_ms >= m.timeout_ms { return "timed out while connecting" }
+        let left_ms = m.timeout_ms - spent_ms
+        let limit = std.os.Timespec { sec: (left_ms / 1000).to_i64(), nsec: (left_ms % 1000 * 1_000_000).to_i64() }
         match move (try std.sys.Net.connect(addr, .Some(limit))) {
             .Ok(fd) => {
                 std.sys.Net.close_quiet(move fd)

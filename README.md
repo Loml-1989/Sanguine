@@ -8,30 +8,27 @@ The picture is a drop of blood that beats, and every service is a red cell afloa
 
 It is also there to play with: tap the drop to splash it, or hold it and pull. Calm mode, under Settings, turns it into a still picture.
 
-> [!IMPORTANT]
-> **Status: not compiled yet.** This code was written against the sources of Blood 0.0.26 and passes a syntax check with Blood's own grammar, but neither the monitor nor the drop has been through the Blood compiler. The first CI run is the first real build. Remove this note once CI is green.
-
 ## What it does
 
 - Watches anything it can reach: apps at home, your website, an API or somebody else's service
 - Checks **HTTP** and HTTPS addresses (status and keyword, following redirects), **TCP** ports, and **push** monitors for cron jobs and backups
 - Forgives a set number of failures before it calls a service down, looking again after 10 seconds
 - Knows the difference between "the site is down" and "my internet is down" (`depends_on`)
-- Alerts through **ntfy** or a JSON **webhook**, both of which you can host yourself
+- Alerts through **ntfy** or a JSON **webhook**, both of which you can host yourself. An alert that can't be delivered is tried again for a day, also after a restart, and never holds up the checks
 - Is set up **from the dashboard**: add, edit, pause and mute services, choose where alerts go and send a test, all without a restart or a settings file
 - Finds a service by typing `/`, shows only what is down, sorts by speed or uptime, and lists recent outages
-- Keeps 90 days of history that survives restarts and power cuts
+- Keeps 90 days of history. Outages, alerts and pauses are on disk within seconds; after a power cut, up to 5 minutes of response times may be missing
 - Has a JSON API at `/api/status` and Prometheus metrics at `/metrics`
 
 ## Privacy
 
 - It connects only to the services you list, where they redirect, the notification channels you add and your DNS resolver.
-- A site on the internet sees what any visitor shows it: your public IP address, plus the name `sanguine`. The checks send nothing else about you.
-- A public site can't redirect a check to a private address in your home.
+- A site on the internet sees what any visitor shows it: your public IP address, plus the name and version of sanguine. The checks send nothing else about you.
+- A public site can't redirect a check to a private address in your home. The address is judged at the moment of connecting, so changing DNS answers don't help it.
 - The dashboard loads nothing from other hosts, sets no cookies and remembers only your order and motion choices, in your own browser. Its typeface is built in. A strict Content-Security-Policy enforces the first part.
 - Requests to the dashboard are not logged.
 - It listens on `127.0.0.1` until you say otherwise.
-- The dashboard hides the addresses it watches unless you choose to show them. An access token for alerts is never sent back to the browser.
+- The dashboard hides the addresses it watches unless you choose to show them. An access token for alerts is never sent back to the browser, and it is kept only for the address you gave it for.
 
 ## Run it
 
@@ -67,17 +64,17 @@ Open <http://127.0.0.1:8420> and add your first service. No settings file is nee
 | Option | Meaning |
 |---|---|
 | `--config FILE` | The settings file, `sanguine.toml` by default |
-| `--check` | Check the settings file and stop |
+| `--check` | Check the settings, from the file and the dashboard, and stop |
 | `--healthcheck` | Ask the running program whether it works, for container health checks |
 
 ## Settings
 
 There are two places for them, and you can use either or both.
 
-- **The dashboard** keeps its services and alerts in `data/settings.json`. Download a backup under Settings.
+- **The dashboard** keeps its services and alerts in `data/settings.json`. Download a backup under Settings. It holds the addresses of your push monitors, so keep it private. It doesn't hold access tokens for alerts, which you type in again after restoring it elsewhere.
 - **`sanguine.toml`** is optional. It holds what the dashboard can't change: the address and port to listen on, the password and the data folder. Services and alerts may go there too, for example to keep them in Git. The dashboard shows those but can't edit them. [sanguine.example.toml](sanguine.example.toml) shows every setting, and a misspelt one is refused at startup.
 
-Put `password_env = "NAME"` or `token_env = "NAME"` to read a secret from the environment instead of the file.
+The password must have at least 12 characters, because nothing slows down guessing. Put `password_env = "NAME"` or `token_env = "NAME"` to read a secret from the environment instead of the file.
 
 ### Who may change things
 
@@ -112,7 +109,7 @@ Sanguine sees the internet from your home. It can't tell whether a site is down 
 
 ### Push monitors
 
-Add a service of the kind "Job" on the dashboard, which then shows the command to run, or use `type = "push"`. Call the address when the job succeeds. If no call comes within `interval` plus `grace` seconds, it's down.
+Add a service of the kind "Job" on the dashboard, which then shows the command to run, or use `type = "push"`. Call the address when the job succeeds. If no call comes within `interval` plus `grace` seconds, it's down, also if sanguine was restarted meanwhile. A token may hold letters, digits, `-` and `_`.
 
 ```sh
 restic backup /srv && curl -fsS -X POST http://nas.lan:8420/api/push/TOKEN
@@ -130,6 +127,7 @@ restic backup /srv && curl -fsS -X POST http://nas.lan:8420/api/push/TOKEN
 - **HTTPS checks need TLS 1.3 and a certificate the system trusts.** Most public sites have both. One that only offers TLS 1.2 would be reported as down, so watch it with a TCP check on port 443. For a self-signed service at home, do the same or add your CA to the system store.
 - **HTTP checks use IPv4.** TCP checks also work with IPv6.
 - Some public sites block automated visitors and answer 403 or 429 although they work. Set `status` to accept that code, or use a TCP check.
+- A keyword can only be looked for in a page of up to 1 MiB. A longer page counts as down if you set one.
 - There is no ICMP ping, because it needs extra privileges. Use a TCP check on a port that is open.
 - A monitor can't report its own machine's failure. Run a second one elsewhere, or have this one watched.
 
