@@ -1,0 +1,14 @@
+# Changelog
+
+## [Unreleased]
+
+## [0.2.0]
+
+### Added
+
+- HTTP/HTTPS, TCP, and push monitors with `depends_on` alert suppression and retry grace.
+- Dashboard UI with WebGL/WebAssembly or JavaScript blood-drop scene, search, sorting, filtering, and settings backup/restore.
+- Self-hosted ntfy and JSON webhook notifications with a persistent retry outbox.
+- JSON status API (`/api/status`), Prometheus metrics (`/metrics`), health endpoint (`/healthz`), `--check`, and `--healthcheck`.
+- Container image (`Dockerfile`), Docker Compose setup (`compose.yaml`), and systemd service unit (`deploy/sanguine.service`).
+- GitHub Actions CI, tagged release workflow, Dependabot configuration, and issue templates.

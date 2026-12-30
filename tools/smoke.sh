@@ -4,7 +4,12 @@
 set -eu
 bin=$(realpath "$1")
 dir=$(mktemp -d)
-port=18420 web=18421 dead=18422
+# Three ports that nothing uses now.
+set -- $(python3 -c '
+import socket
+s = [socket.create_server(("127.0.0.1", 0)) for _ in range(3)]
+print(*(x.getsockname()[1] for x in s))')
+port=$1 web=$2 dead=$3
 pids=""
 cleanup() { for p in $pids; do kill "$p" 2>/dev/null || :; done; rm -rf "$dir"; }
 trap cleanup EXIT
@@ -84,7 +89,7 @@ curl -fsS -u admin:smoke-test-password -X PUT -H 'X-Sanguine: 1' -H 'Content-Typ
   -d '{"version":1,"revision":0,"title":"Smoke","show_targets":false,"channels":[],"monitors":[{"name":"Added","url":"http://127.0.0.1:'"$web"'/"}]}' >/dev/null || fail "the settings were refused"
 sleep 3
 curl -fsS -u admin:smoke-test-password "$at/metrics" | grep -q '^sanguine_up{id="added",.*} 1$' || fail "the added monitor wasn't checked"
-[ "$(stat -c %a "$dir/data/settings.json")" = 600 ] || fail "others can read the settings"
+[ "$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$dir/data/settings.json")" = 0o600 ] || fail "others can read the settings"
 
 kill -TERM "$main"
 wait "$main" || fail "it did not stop cleanly"

@@ -1,22 +1,26 @@
-FROM debian:trixie-slim AS build
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates clang curl git lld && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY tools/install-blood.sh tools/
 RUN sh tools/install-blood.sh
 ENV PATH="/root/.blood/bin:${PATH}" BLOOD_CPU=generic
 COPY package.* ./
+RUN blood pkg fetch --frozen
 COPY src src
 COPY scene scene
 COPY tools/build-scene.sh tools/
-# Without the WebAssembly, the page runs a translation of the same source.
-RUN sh tools/build-scene.sh || echo 'The scene did not compile to WebAssembly; carrying on without it.'
-RUN blood pkg lock && blood build sanguine.main -o /sanguine
+RUN sh tools/build-scene.sh
+RUN blood build --release --frozen sanguine.main -o /sanguine
 
-FROM debian:trixie-slim
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
- && useradd --system --uid 10001 --no-create-home sanguine && install -d -o sanguine /data /config
+ && groupadd --system --gid 10001 sanguine \
+ && useradd --system --uid 10001 --gid 10001 --no-create-home sanguine \
+ && install -d -o sanguine -g sanguine -m 0750 /data \
+ && install -d -o root -g root -m 0755 /config
 COPY --from=build /sanguine /usr/local/bin/sanguine
-USER 10001
+COPY --chown=root:root --chmod=0644 deploy/docker.toml /config/sanguine.toml
+USER 10001:10001
 WORKDIR /
 VOLUME /data
 EXPOSE 8420

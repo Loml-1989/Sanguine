@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+          - macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Install toolchain dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19
+          echo "BLOOD_CC=clang-19" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=wasm-ld-19" >> "$GITHUB_ENV"
+
+      - name: Install toolchain dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install llvm lld
+          echo "BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang" >> "$GITHUB_ENV"
+          echo "BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          sh tools/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch locked packages
+        run: blood pkg fetch --frozen
+
+      - name: Check Blood sources
+        run: blood check --frozen
+
+      - name: Run Blood tests
+        run: blood test --frozen
+
+      - name: Run scene tests
+        run: (cd scene && blood test --frozen)
+
+      - name: Check embedded web assets
+        run: tools/embed.sh --check
+
+      - name: Check translated scene JS
+        run: tools/scene.py --check
+
+      - name: Build scene WebAssembly and check parity
+        run: |
+          tools/build-scene.sh --wasm-out "$RUNNER_TEMP/pulse.wasm"
+          node tools/scene_parity.mjs "$RUNNER_TEMP/pulse.wasm"
+
+      - name: Run web tests
+        run: node --test web_tests/
+
+      - name: Build sanguine
+        run: blood build --frozen sanguine.main -o ./sanguine
+
+      - name: Run smoke tests
+        run: tools/smoke.sh ./sanguine
+
+  docker:
+    name: Docker build and health check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          load: true
+          tags: sanguine:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify container starts healthy
+        run: |
+          docker volume create sanguine-ci-data
+          trap 'docker rm -f sanguine-ci >/dev/null 2>&1 || :; docker volume rm sanguine-ci-data >/dev/null 2>&1 || :' EXIT
+          docker run -d \
+            --name sanguine-ci \
+            --read-only \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges:true \
+            --memory=256m \
+            --stop-timeout=30 \
+            --health-interval=2s \
+            --health-start-period=2s \
+            -e SANGUINE_PASSWORD=ci-test-password-123 \
+            -v sanguine-ci-data:/data \
+            -v "$PWD/deploy/docker.toml:/config/sanguine.toml:ro" \
+            -p 127.0.0.1:8420:8420 \
+            sanguine:ci
+          status=""
+          for _ in $(seq 30); do
+            status=$(docker inspect --format='{{.State.Health.Status}}' sanguine-ci)
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            sleep 1
+          done
+          if [ "$status" != "healthy" ]; then
+            docker logs sanguine-ci || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:8420/healthz
+          curl -fsS -u admin:ci-test-password-123 http://127.0.0.1:8420/api/status >/dev/null
+          docker stop -t 30 sanguine-ci

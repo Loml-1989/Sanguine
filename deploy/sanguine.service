@@ -1,6 +1,6 @@
 # /etc/systemd/system/sanguine.service
-# Settings: /etc/sanguine/sanguine.toml, with dir = "/var/lib/sanguine"
-# Secrets:  /etc/sanguine/env, with lines such as SANGUINE_PASSWORD=...
+# Settings: /etc/sanguine/sanguine.toml (mode 0644), with dir = "/var/lib/sanguine"
+# Secrets:  /etc/sanguine/env (mode 0600), with lines such as SANGUINE_PASSWORD=...
 [Unit]
 Description=Sanguine uptime monitor
 Wants=network-online.target
@@ -9,23 +9,37 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/sanguine --config /etc/sanguine/sanguine.toml
 EnvironmentFile=-/etc/sanguine/env
+WorkingDirectory=/var/lib/sanguine
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=30s
 DynamicUser=yes
 StateDirectory=sanguine
+StateDirectoryMode=0700
+UMask=0077
 CapabilityBoundingSet=
 NoNewPrivileges=yes
+DevicePolicy=closed
+MemoryDenyWriteExecute=yes
 PrivateDevices=yes
 PrivateTmp=yes
 ProtectClock=yes
 ProtectControlGroups=yes
 ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
+ProtectProc=invisible
+ProcSubset=pid
 ProtectSystem=strict
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
 
 [Install]
 WantedBy=multi-user.target

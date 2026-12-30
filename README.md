@@ -138,6 +138,7 @@ blood test                     # the tests
 blood check                    # types, ownership and services
 tools/smoke.sh ./sanguine      # runs a build against local services
 (cd scene && blood test)       # the drop's own tests
+node --test web_tests/         # the dashboard's tests
 tools/scene.py                 # after changing scene/pulse.blood: translates it into web/pulse.js
 tools/build-scene.sh           # and compiles it into src/pulse_wasm.blood
 tools/embed.sh                 # after either, or changing web/: copies web/ into src/assets.blood
@@ -154,7 +155,7 @@ tools/embed.sh                 # after either, or changing web/: copies web/ int
 | `web/scene.js` | Draws the drop with WebGL and passes on your finger |
 | `web/` | The rest of the dashboard, in plain JavaScript without libraries |
 
-To release, set the version in `package.blood` and `src/main.blood`, then push a tag such as `v0.2.0`. GitHub Actions builds the archives and the container image.
+To release, set the version in `package.blood` and `src/main.blood`, describe it in `CHANGELOG.md`, then push a tag such as `v0.2.0`. GitHub Actions builds the archives and the container image.
 
 The liquid follows [Clavet, Beaudoin and Poulin (2005)](https://doi.org/10.1145/1073368.1073400). Letting Blood do the thinking and the graphics card do the drawing is an idea from [Blood Experiments](https://github.com/helioLJ/blood-experiments).
 

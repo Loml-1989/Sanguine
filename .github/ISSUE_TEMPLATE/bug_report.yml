@@ -1,0 +1,25 @@
+name: Bug report
+description: Report something that broke or behaved unexpectedly
+title: "[Bug]: "
+body:
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Minimal steps, settings (with secrets removed), or curl commands.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sanguine version and environment
+      description: Binary version, OS/arch or container runtime.
+    validations:
+      required: true

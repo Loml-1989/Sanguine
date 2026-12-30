@@ -1,0 +1,16 @@
+.git
+.github
+.blood
+.env
+.env.*
+data
+sanguine
+sanguine.toml
+**/sanguine.toml
+*.o
+*.key
+*.pem
+*.crt
+secrets
+docs
+web_tests

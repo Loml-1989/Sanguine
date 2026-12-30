@@ -44,6 +44,154 @@ const percent = (up, all) => (!all ? "–" : up === all ? "100%" : (Math.floor((
 const sentence = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const ended = (s) => sentence(s) + (/[.!?]$/.test(s) ? "" : ".");
 
+// ---------- settings rules & backups ----------
+
+const BACKUP_VERSION = 1;
+const SETTINGS_KEYS = new Set(["version", "revision", "title", "show_targets", "monitors", "channels"]);
+
+const slug = (name) => String(name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const channelId = (c) => slug(c.id || (c.name && c.name.trim()) || c.type || "");
+const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const channelLabel = (c) => c.name || c.type || c.id || "unnamed";
+
+/** Validates the JSON structure of a settings backup before applying it. */
+function validateBackup(data) {
+  if (!isPlainObject(data)) return { ok: false, error: "That file isn't a sanguine backup." };
+  for (const key of Object.keys(data)) {
+    if (!SETTINGS_KEYS.has(key)) return { ok: false, error: "That file isn't a sanguine backup." };
+  }
+  if (data.version !== BACKUP_VERSION) {
+    return {
+      ok: false,
+      error: typeof data.version === "number"
+        ? "That backup is from another version of sanguine."
+        : "That file isn't a sanguine backup.",
+    };
+  }
+  if (data.title !== undefined && typeof data.title !== "string") {
+    return { ok: false, error: "That backup has an invalid dashboard name." };
+  }
+  if (data.show_targets !== undefined && typeof data.show_targets !== "boolean") {
+    return { ok: false, error: "That backup has an invalid settings flag." };
+  }
+  if (data.revision !== undefined && (typeof data.revision !== "number" || !Number.isInteger(data.revision) || data.revision < 0)) {
+    return { ok: false, error: "That backup has an invalid revision." };
+  }
+  if (!Array.isArray(data.monitors) || !Array.isArray(data.channels)) {
+    return { ok: false, error: "That backup is missing its services or alerts list." };
+  }
+  for (const m of data.monitors) {
+    if (!isPlainObject(m) || typeof m.name !== "string") {
+      return { ok: false, error: "A service in that backup has an invalid shape." };
+    }
+    if ((m.id !== undefined && typeof m.id !== "string") || (m.type !== undefined && typeof m.type !== "string")) {
+      return { ok: false, error: "A service in that backup has an invalid shape." };
+    }
+  }
+  for (const c of data.channels) {
+    if (!isPlainObject(c) || typeof c.type !== "string" || typeof c.url !== "string") {
+      return { ok: false, error: "An alert channel in that backup has an invalid shape." };
+    }
+    if ((c.id !== undefined && typeof c.id !== "string") ||
+        (c.name !== undefined && typeof c.name !== "string") ||
+        (c.token !== undefined && typeof c.token !== "string") ||
+        (c.has_token !== undefined && typeof c.has_token !== "boolean")) {
+      return { ok: false, error: "An alert channel in that backup has an invalid shape." };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Prepares a validated backup for PUT /api/settings, clearing has_token on channels whose id+url
+ * do not match a channel with a stored token in currentSettings.
+ */
+function prepareRestore(backup, currentSettings) {
+  const check = validateBackup(backup);
+  if (!check.ok) throw new Error(check.error);
+  const current = (currentSettings && Array.isArray(currentSettings.channels)) ? currentSettings.channels : [];
+  const needsToken = [];
+  const channels = backup.channels.map((c) => {
+    const copy = structuredClone(c);
+    const cid = channelId(copy);
+    if (copy.has_token && !copy.token) {
+      const matches = current.some((cur) => cur.id === cid && cur.url === copy.url && cur.has_token);
+      if (!matches) {
+        copy.has_token = false;
+        needsToken.push(channelLabel(copy));
+      }
+    }
+    return copy;
+  });
+  return {
+    settings: {
+      version: BACKUP_VERSION,
+      revision: currentSettings ? currentSettings.revision : 0,
+      title: backup.title ?? "",
+      show_targets: backup.show_targets ?? false,
+      monitors: structuredClone(backup.monitors),
+      channels,
+    },
+    needsToken,
+  };
+}
+
+function describeBackupDownload(settings) {
+  const missing = (settings?.channels || []).filter((c) => c.has_token).map(channelLabel);
+  if (missing.length) {
+    return "Backup downloaded. Keep it private: it holds push addresses. No alert tokens are included — when restoring elsewhere, enter the token again for: " + missing.join(", ") + ".";
+  }
+  return "Backup downloaded. Keep it private: it holds push addresses and no alert tokens.";
+}
+
+function describeBackupRestore(monitorCount, needsToken) {
+  const base = "Restored " + services(monitorCount);
+  return needsToken.length
+    ? base + ". Enter the access token again for: " + needsToken.join(", ") + "."
+    : base + ".";
+}
+
+function buildChannelAdd(fresh) {
+  const name = fresh.name.trim() || (fresh.type === "ntfy" ? "ntfy" : "Webhook");
+  const url = fresh.url.trim();
+  const token = fresh.token || "";
+  return { id: "", name, type: fresh.type, url, token, has_token: Boolean(token) };
+}
+
+function channelTokenHelp(draft) {
+  if (!draft.hadToken) return "Only if the place asks for one.";
+  if (draft.remove_token) return "The saved access token will be removed when you save.";
+  if (draft.url.trim() !== draft.oldUrl) return "Changing the address requires typing the access token again (or removing it).";
+  return "Leave empty to keep the saved token. Changing the address requires typing it again.";
+}
+
+function buildChannelEdit(editing) {
+  const name = editing.name.trim() || (editing.type === "ntfy" ? "ntfy" : "Webhook");
+  const url = editing.url.trim();
+  const token = editing.remove_token ? "" : (editing.token || "");
+  const urlChanged = url !== editing.oldUrl;
+  if (editing.hadToken && !editing.remove_token && urlChanged && !token) {
+    throw new Error("Changing the address requires typing the access token again, or remove the saved token.");
+  }
+  const has_token = editing.remove_token ? false : (Boolean(token) || Boolean(editing.hadToken));
+  return { id: editing.id, name, type: editing.type, url, token, has_token };
+}
+
+function applyChannelEdit(channels, editing) {
+  const updated = buildChannelEdit(editing);
+  const out = channels.slice();
+  const at = out.findIndex((c) => c.id === editing.id);
+  if (at < 0) out.push(updated); else out[at] = updated;
+  return out;
+}
+
+function formatConflictMessage(refetched, extra) {
+  const base = refetched
+    ? "Settings were changed elsewhere. The latest settings are now loaded — review and try saving again."
+    : "Settings were changed elsewhere. Try again in a moment.";
+  return extra ? base + " " + extra : base;
+}
+
 // ---------- what we know ----------
 
 let shot = null; // the last answer from /api/status
@@ -56,7 +204,7 @@ try { Object.assign(like, JSON.parse(localStorage.getItem("sanguine") || "{}"));
 const remember = () => { try { localStorage.setItem("sanguine", JSON.stringify(like)); } catch { /* only for this visit, then */ } };
 
 const stateOf = (m) => (m.paused ? "Paused" : m.health);
-const find = (id) => shot.monitors.find((m) => m.id === id);
+const find = (id) => shot && shot.monitors.find((m) => m.id === id);
 
 async function api(method, path, body) {
   let answer;
@@ -71,14 +219,18 @@ async function api(method, path, body) {
   }
   let data = null;
   try { data = JSON.parse(await answer.text()); } catch { /* not every answer is JSON */ }
-  if (!answer.ok) throw new Error(ended((data && data.error) || "that didn't work (status " + answer.status + ")"));
+  if (!answer.ok) {
+    const err = new Error(ended((data && data.error) || "that didn't work (status " + answer.status + ")"));
+    err.status = answer.status;
+    throw err;
+  }
   return data;
 }
 
 function toast(text) {
   const p = h("p", {}, text);
-  // An open sheet covers the rest of the page, so messages go inside it.
-  ($("sheet").open ? $("sheet") : document.body).append($("toasts"));
+  const host = $("sheet").open ? $("sheet") : document.body;
+  if ($("toasts").parentNode !== host) host.append($("toasts"));
   $("toasts").append(p);
   setTimeout(() => p.remove(), 3500);
 }
@@ -132,7 +284,11 @@ function dayBars(m, n, tall) {
 
 // Calls `say` with the index under the pointer, or null when it leaves.
 function track(el, n, say) {
-  const at = (e) => { const b = el.getBoundingClientRect(); say(Math.min(n - 1, Math.max(0, Math.floor(((e.clientX - b.left) / b.width) * n)))); };
+  const at = (e) => {
+    const b = el.getBoundingClientRect();
+    if (!b.width) return;
+    say(Math.min(n - 1, Math.max(0, Math.floor(((e.clientX - b.left) / b.width) * n))));
+  };
   el.addEventListener("pointermove", at);
   el.addEventListener("pointerdown", at);
   el.addEventListener("pointerleave", () => say(null));
@@ -196,6 +352,7 @@ const SORTS = {
 function drawList() {
   const wanted = shot.monitors.filter((m) => (show === "all" || stateOf(m) === show) && (!words || (m.name + " " + m.group + " " + m.target).toLowerCase().includes(words)));
   const focused = document.activeElement?.dataset?.id;
+  const inEmpty = !focused && $("list").contains(document.activeElement);
   const out = [];
   if (!shot.monitors.length) {
     out.push(h("div", { class: "empty" }, h("h2", {}, "Add your first service"),
@@ -220,6 +377,7 @@ function drawList() {
   }
   $("list").replaceChildren(...out);
   if (focused) document.querySelector('.card[data-id="' + CSS.escape(focused) + '"]')?.focus({ preventScroll: true });
+  else if (inEmpty) $("list").querySelector(".empty button")?.focus({ preventScroll: true });
 }
 
 function showAll() {
@@ -235,7 +393,7 @@ function drawChips() {
   const all = [["all", "All", s.monitors.length], ["Down", "Down", s.down], ["Up", "Up", s.up], ["Paused", "Paused", s.paused]];
   $("chips").replaceChildren(...all.filter(([key, , n]) => n || key === "all" || key === show).map(([key, label, n]) =>
     h("button", { type: "button", "data-chip": key, "aria-pressed": String(show === key), onclick: () => { show = key; drawChips(); drawList(); } }, label, h("b", {}, count(n)))));
-  if (focused) document.querySelector('[data-chip="' + focused + '"]')?.focus();
+  if (focused) document.querySelector('[data-chip="' + CSS.escape(focused) + '"]')?.focus();
 }
 
 function drawEvents() {
@@ -264,25 +422,49 @@ function draw() {
   $("foot").replaceChildren(
     h("span", {}, h("i"), "Checks passed"), h("span", {}, h("i", { class: "bad" }), "Checks failed"), h("span", {}, h("i", { class: "none" }), "No checks"),
     h("span", {}, "Read at " + clock(s.now) + " from sanguine " + s.version));
-  Scene.set(s.monitors.slice().sort((a, b) => RANK.indexOf(stateOf(a)) - RANK.indexOf(stateOf(b)))
-    .map((m) => ({ id: m.id, name: m.name, health: stateOf(m), beat: m.samples.length ? m.samples[m.samples.length - 1].at : 0 })));
+  if (typeof Scene !== "undefined") {
+    Scene.set(s.monitors.slice().sort((a, b) => RANK.indexOf(stateOf(a)) - RANK.indexOf(stateOf(b)))
+      .map((m) => ({ id: m.id, name: m.name, health: stateOf(m), beat: m.samples.length ? m.samples[m.samples.length - 1].at : 0 })));
+  }
 }
 
 // ---------- the sheet ----------
 
-let view = null; // { kind: "detail", id, range }, { kind: "form", more } or { kind: "settings", channel, adding }
+let view = null; // { kind: "detail", id, range }, { kind: "form", more } or { kind: "settings", ... }
+let opener = null;
+let sheetSeq = 0;
+
+function captureOpener() {
+  const active = document.activeElement;
+  if (active?.dataset?.id) return { type: "card", id: active.dataset.id };
+  if (active?.id) return { type: "id", id: active.id };
+  return null;
+}
+
+function restoreOpener() {
+  if (!opener) return;
+  const target = opener.type === "card"
+    ? document.querySelector('.card[data-id="' + CSS.escape(opener.id) + '"]')
+    : $(opener.id);
+  opener = null;
+  target?.focus({ preventScroll: true });
+}
 
 function sheet(title, body, foot) {
   const el = $("sheet"), top = el.querySelector(".sheet-body")?.scrollTop || 0, again = el.open && el.dataset.kind === view.kind;
-  document.body.append($("toasts"));
+  const active = el.open && el.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = active?.dataset?.focus || null;
+  if (!el.open) opener = captureOpener();
+  if ($("toasts").parentNode !== document.body) document.body.append($("toasts"));
   el.dataset.kind = view.kind;
   el.replaceChildren(
     h("div", { class: "sheet-top" }, h("h2", { id: "sheet-title" }, title),
-      h("button", { class: "round", type: "button", "aria-label": "Close", onclick: () => el.close() }, svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: "M6 6l12 12M18 6L6 18" })))),
+      h("button", { class: "round", type: "button", "aria-label": "Close", "data-focus": "sheet-close", onclick: () => el.close() }, svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: "M6 6l12 12M18 6L6 18" })))),
     h("div", { class: "sheet-body" }, body));
   if (foot) el.append(h("div", { class: "sheet-foot" }, foot));
   if (!el.open) el.showModal();
   if (again) el.querySelector(".sheet-body").scrollTop = top;
+  if (focusKey) el.querySelector('[data-focus="' + CSS.escape(focusKey) + '"]')?.focus({ preventScroll: true });
   el.append($("toasts"));
 }
 
@@ -293,9 +475,16 @@ async function busy(button, job) {
   button.disabled = false;
 }
 
-function choose(name, options, now, change, small) {
-  return h("div", { class: "pick" + (small ? " small" : ""), role: "radiogroup" }, options.map(([value, label]) =>
-    h("label", {}, h("input", { type: "radio", name, value, checked: value === now, onchange: () => change(value) }), h("span", {}, label))));
+function choose(name, options, now, change, small, label, focusPrefix) {
+  return h("div", { class: "pick" + (small ? " small" : ""), role: "radiogroup", "aria-label": label }, options.map(([value, text]) =>
+    h("label", {}, h("input", {
+      type: "radio",
+      name,
+      value,
+      "data-focus": focusPrefix ? focusPrefix + value : undefined,
+      checked: value === now,
+      onchange: () => change(value),
+    }), h("span", {}, text))));
 }
 
 function copyLine(text) {
@@ -313,14 +502,22 @@ function copyLine(text) {
       box.remove();
     }
   };
-  return h("div", { class: "copy" }, h("code", {}, text), h("button", { class: "quiet", type: "button", onclick: copy }, "Copy"));
+  return h("div", { class: "copy" }, h("code", {}, text), h("button", { class: "quiet", type: "button", "data-focus": "copy", onclick: copy }, "Copy"));
 }
 
 // ---------- one service ----------
 
 function openDetail(id) {
+  sheetSeq++;
   view = { kind: "detail", id, range: "checks" };
   drawDetail();
+  const m = find(id);
+  if (!form || (m && !m.locked && !form.settings.monitors.some((f) => f.id === id))) {
+    api("GET", "/api/settings").then((f) => {
+      form = f;
+      if ($("sheet").open && view?.kind === "detail" && view.id === id) drawDetail();
+    }, () => {});
+  }
 }
 
 const actionOf = (m, path) => api("POST", "/api/monitors/" + encodeURIComponent(m.id) + "/" + path);
@@ -375,25 +572,30 @@ function drawDetail() {
       : at.d.down ? count(at.d.down) + " of " + count(at.d.up + at.d.down) + " checks failed" : "all " + count(at.d.up) + " checks passed");
   });
 
-  const mute = h("select", { class: "mute", "aria-label": "Mute alerts", onchange: (e) => {
+  const mute = h("select", { class: "mute", "aria-label": "Mute alerts", "data-focus": "mute", onchange: (e) => {
     const minutes = e.target.value;
-    e.target.blur();
-    busy(e.target, async () => { await actionOf(m, "mute/" + minutes); await refresh(); toast(minutes === "0" ? "Alerts are on again" : "Alerts muted"); });
+    if (!minutes) return;
+    busy(e.target, async () => {
+      await actionOf(m, "mute/" + minutes);
+      await refresh();
+      if ($("sheet").open && view?.kind === "detail" && view.id === m.id) drawDetail();
+      toast(minutes === "0" ? "Alerts are on again" : "Alerts muted");
+    });
   } }, h("option", { value: "" }, muted ? "Muted until " + moment(m.muted_until) : "Mute alerts"),
     [...(muted ? [["0", "Unmute"]] : []), ["60", "for 1 hour"], ["480", "for 8 hours"], ["1440", "for a day"], ["10080", "for a week"]].map(([v, t]) => h("option", { value: v }, t)));
 
   sheet(m.name, [
     h("div", {}, h("p", {}, h("span", { class: "pill " + state.toLowerCase() }, state), " ", line(m)), m.target && h("p", { class: "muted where" }, m.target)),
     form?.can_edit && h("div", { class: "actions" },
-      m.paused ? h("button", { class: "solid", type: "button", onclick: run("resume", "Watching " + m.name + " again") }, "Resume") : null,
-      !m.paused && m.kind !== "push" ? h("button", { class: "solid", type: "button", onclick: (e) => { run("check", "Checking now")(e); setTimeout(refresh, 1500); } }, "Check now") : null,
-      !m.paused ? h("button", { class: "quiet", type: "button", onclick: run("pause", m.name + " is paused") }, "Pause") : null,
-      mine && h("button", { class: "quiet", type: "button", onclick: () => openForm(mine) }, "Edit"),
+      m.paused ? h("button", { class: "solid", type: "button", "data-focus": "resume", onclick: run("resume", "Watching " + m.name + " again") }, "Resume") : null,
+      !m.paused && m.kind !== "push" ? h("button", { class: "solid", type: "button", "data-focus": "check", onclick: (e) => { run("check", "Checking now")(e); setTimeout(refresh, 1500); } }, "Check now") : null,
+      !m.paused ? h("button", { class: "quiet", type: "button", "data-focus": "pause", onclick: run("pause", m.name + " is paused") }, "Pause") : null,
+      mine && h("button", { class: "quiet", type: "button", "data-focus": "edit", onclick: () => openForm(mine) }, "Edit"),
       mute),
     h("dl", { class: "figures" }, [["7 days", 7], ["30 days", 30], ["90 days", 90]].map(([t, n]) => h("div", {}, h("dt", {}, t), h("dd", {}, over(n))))),
     mine && m.kind === "push" && h("div", {}, h("h3", {}, "Have the job run this when it's done"), copyLine("curl -fsS -X POST " + location.origin + "/api/push/" + mine.token)),
     m.kind !== "push" && h("div", {}, h("div", { class: "between" }, h("h3", {}, "Response time"),
-      choose("range", [["checks", "Latest"], ["days", "90 days"]], view.range, (v) => { view.range = v; drawDetail(); }, true)), chart(m)),
+      choose("range", [["checks", "Latest"], ["days", "90 days"]], view.range, (v) => { view.range = v; drawDetail(); }, true, "Response time range", "range-")), chart(m)),
     h("div", {}, h("h3", {}, "Last 90 days"), bars.strip, read),
     h("div", {}, h("h3", {}, "Outages"), m.outages.length
       ? h("ul", { class: "outages" }, m.outages.slice().reverse().map((o) => h("li", {}, h("b", {}, moment(o.start) + (o.end ? ", for " + span(o.end - o.start) : ", still down")), h("p", {}, ended(o.reason)))))
@@ -409,8 +611,12 @@ const secret = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => 
 const EVERY = [[10, "10 seconds"], [30, "30 seconds"], [60, "minute"], [300, "5 minutes"], [900, "15 minutes"], [3600, "hour"], [21600, "6 hours"], [86400, "day"], [604800, "week"]];
 
 // A labelled input that fills `into[key]`, which is what gets saved.
-function field(into, key, label, { options, numeric, ...props }, help) {
-  const id = "f-" + key, take = (e) => { into[key] = numeric ? Number(e.target.value) : e.target.value; };
+function field(into, key, label, { options, numeric, idPrefix, oninput, ...props }, help) {
+  const id = (idPrefix || "f-") + key;
+  const take = (e) => {
+    into[key] = numeric ? (e.target.value === "" ? 0 : Number(e.target.value)) : e.target.value;
+    if (oninput) oninput(e);
+  };
   const input = options
     ? h("select", { id, onchange: take }, options.map(([v, t]) => h("option", { value: String(v), selected: String(v) === String(into[key]) }, t)))
     : h("input", { id, ...props, value: String(into[key]), oninput: take });
@@ -421,44 +627,73 @@ function field(into, key, label, { options, numeric, ...props }, help) {
 async function save(change) {
   const next = structuredClone(form.settings);
   change(next);
-  form = await api("PUT", "/api/settings", next);
+  try {
+    form = await api("PUT", "/api/settings", next);
+  } catch (err) {
+    if (err.status === 409) {
+      let refetched = false;
+      try {
+        form = await api("GET", "/api/settings");
+        refetched = true;
+      } catch { /* keep the error clear even if refetching failed */ }
+      const conflict = new Error(formatConflictMessage(refetched));
+      conflict.status = 409;
+      conflict.refetched = refetched;
+      throw conflict;
+    }
+    throw err;
+  }
   await refresh();
 }
 
 async function openForm(old) {
+  const seq = ++sheetSeq;
   try {
-    form = await api("GET", "/api/settings");
+    const fetched = await api("GET", "/api/settings");
+    if (seq !== sheetSeq) return;
+    form = fetched;
     if (!form.can_edit) throw new Error(form.why_not);
   } catch (e) { toast(e.message); return; }
   view = { kind: "form", more: false };
   const draft = { ...NEW, ...(old || {}) };
   if (!draft.token) draft.token = secret();
   drawForm(draft, old);
-  if (!old) $("f-name").focus();
+  if (!old) $("f-name")?.focus();
 }
 
 function drawForm(draft, old, problem) {
   const push = draft.type === "push", web = draft.type === "http";
   const every = EVERY.some(([s]) => s === draft.interval) ? EVERY : [[draft.interval, span(draft.interval)], ...EVERY];
-  const others = shot.monitors.filter((m) => m.id !== draft.id).map((m) => [m.id, m.name]);
-  const groups = [...new Set(shot.monitors.map((m) => m.group).filter(Boolean))];
+  const monitors = shot?.monitors || [];
+  const others = monitors.filter((m) => m.id !== draft.id).map((m) => [m.id, m.name]);
+  const groups = [...new Set(monitors.map((m) => m.group).filter(Boolean))];
   const submit = h("button", { class: "solid", type: "submit", form: "edit" }, old ? "Save changes" : "Start watching");
 
-  const remove = old && h("button", { class: "quiet", type: "button", onclick: (e) => {
+  const remove = old && h("button", { class: "quiet", type: "button", onclick: async (e) => {
     const b = e.currentTarget;
     if (b.className !== "danger") { b.className = "danger"; b.textContent = "Delete with its history"; return; }
-    busy(b, async () => {
+    b.disabled = true;
+    try {
       await save((s) => { s.monitors = s.monitors.filter((f) => f.id !== old.id); });
       $("sheet").close();
       toast(old.name + " is deleted");
-    });
+    } catch (err) {
+      if (err.status === 409 && err.refetched && !form.settings.monitors.some((f) => f.id === old.id)) {
+        await refresh();
+        $("sheet").close();
+        toast(old.name + " was already deleted");
+        return;
+      }
+      drawForm(draft, old, err.message);
+      $("sheet").querySelector(".problem")?.scrollIntoView({ block: "center" });
+    }
   } }, "Delete");
 
   const change = (type) => {
     draft.type = type;
     if (!old) draft.interval = type === "push" ? 86400 : 60;
     drawForm(draft, old);
-    $("sheet").querySelector("[name=type]:checked").focus();
+    $("sheet").querySelector("[name=type]:checked")?.focus();
   };
 
   const send = async (e) => {
@@ -473,8 +708,12 @@ function drawForm(draft, old, problem) {
         if (at < 0) s.monitors.push(ready); else s.monitors[at] = ready;
       });
     } catch (err) {
-      drawForm(draft, old, err.message);
-      $("sheet").querySelector(".problem").scrollIntoView({ block: "center" });
+      let msg = err.message;
+      if (err.status === 409 && err.refetched && old && !form.settings.monitors.some((f) => f.id === old.id)) {
+        msg = formatConflictMessage(true, "That service was removed elsewhere; saving again will add it back.");
+      }
+      drawForm(draft, old, msg);
+      $("sheet").querySelector(".problem")?.scrollIntoView({ block: "center" });
       return;
     }
     // A job needs its address next, and somebody who edited wants to see the result.
@@ -485,7 +724,7 @@ function drawForm(draft, old, problem) {
 
   sheet(old ? "Edit " + old.name : "Add service", h("form", { id: "edit", class: "fields", novalidate: true, onsubmit: send },
     problem && h("p", { class: "problem", role: "alert" }, problem),
-    choose("type", [["http", "Website"], ["tcp", "Port"], ["push", "Job"]], draft.type, change),
+    choose("type", [["http", "Website"], ["tcp", "Port"], ["push", "Job"]], draft.type, change, false, "Service type", "type-"),
     h("p", { class: "muted" }, web ? "Opens an address and checks the answer." : push ? "Waits for a backup or a scheduled job to report in, and tells you when it's late."
       : "Checks that something is listening, such as a database, a game server or a router."),
     field(draft, "name", "Name", { autocomplete: "off", placeholder: web ? "My website" : push ? "Nightly backup" : "NAS" }),
@@ -508,8 +747,20 @@ function drawForm(draft, old, problem) {
 const blank = (type) => ({ id: "", name: "", type, url: "", token: "", has_token: false });
 
 async function openSettings() {
-  try { form = await api("GET", "/api/settings"); } catch (e) { toast(e.message); return; }
-  view = { kind: "settings", channel: blank("ntfy"), adding: !form.file_channels.length && !form.settings.channels.length };
+  const seq = ++sheetSeq;
+  try {
+    const fetched = await api("GET", "/api/settings");
+    if (seq !== sheetSeq) return;
+    form = fetched;
+  } catch (e) { toast(e.message); return; }
+  view = {
+    kind: "settings",
+    general: { title: form.settings.title || shot?.title || "", show_targets: form.settings.show_targets },
+    channel: blank("ntfy"),
+    adding: !form.file_channels.length && !form.settings.channels.length,
+    editing: null,
+    backupNote: "",
+  };
   drawSettings();
 }
 
@@ -518,24 +769,32 @@ async function testResult(id) {
   for (let i = 0; i < 40; i++) {
     await new Promise((done) => setTimeout(done, 750));
     await refresh();
-    const t = shot.tests.find((x) => x.channel === id);
+    const t = shot?.tests.find((x) => x.channel === id);
     if (t && t.at) return t.fault ? "The test failed: " + t.fault : "The test alert was sent. Did it arrive?";
   }
   return "The test is taking long. Try again in a minute.";
 }
 
 function drawSettings(problem) {
-  const can = form.can_edit, s = form.settings, fresh = view.channel;
-  const general = { title: s.title || shot.title, show_targets: s.show_targets };
+  const can = form.can_edit, s = form.settings, fresh = view.channel, general = view.general;
 
-  const apply = async (change, said) => {
-    try { await save(change); } catch (e) {
+  const syncGeneral = () => {
+    view.general = { title: form.settings.title || shot?.title || "", show_targets: form.settings.show_targets };
+  };
+
+  const apply = async (change, said, onSuccess) => {
+    try {
+      await save(change);
+    } catch (e) {
       drawSettings(e.message);
-      $("sheet").querySelector(".problem").scrollIntoView({ block: "center" });
-      return;
+      $("sheet").querySelector(".problem")?.scrollIntoView({ block: "center" });
+      return false;
     }
+    syncGeneral();
+    if (onSuccess) onSuccess();
     drawSettings();
-    toast(said);
+    if (said) toast(said);
+    return true;
   };
 
   const test = (c) => (e) => {
@@ -547,40 +806,176 @@ function drawSettings(problem) {
     }).then(() => { b.textContent = "Send a test"; });
   };
 
-  const channel = (c) => h("div", { class: "channel" },
-    h("div", { class: "between" }, h("b", {}, c.name || c.type), h("span", { class: "pill" }, c.type)),
-    h("p", {}, c.url || "Set in sanguine.toml"),
-    can && h("div", { class: "actions" }, h("button", { class: "quiet", type: "button", onclick: test(c) }, "Send a test"),
-      c.url && h("button", { class: "quiet", type: "button", onclick: () => apply((x) => { x.channels = x.channels.filter((y) => y.id !== c.id); }, (c.name || c.type) + " is removed") }, "Remove")));
+  const startEditChannel = (c) => {
+    view.editing = {
+      id: c.id,
+      type: c.type,
+      oldUrl: c.url,
+      hadToken: Boolean(c.has_token),
+      name: c.name || "",
+      url: c.url || "",
+      token: "",
+      remove_token: false,
+    };
+    drawSettings();
+    $("f-edit-name")?.focus();
+  };
+
+  const channelEditor = (c) => {
+    const draft = view.editing;
+    const isNtfy = draft.type === "ntfy";
+    const helpEl = h("small", {}, channelTokenHelp(draft));
+    const tokenField = field(draft, "token", "Access token", {
+      idPrefix: "f-edit-",
+      type: "password",
+      autocomplete: "off",
+      disabled: draft.remove_token,
+      placeholder: draft.hadToken && !draft.remove_token && draft.url.trim() === draft.oldUrl ? "Leave empty to keep saved token" : "",
+    }, " ");
+    tokenField.querySelector("small").replaceWith(helpEl);
+    const tokenInput = tokenField.querySelector("input");
+
+    const updateTokenState = () => {
+      helpEl.textContent = channelTokenHelp(draft);
+      tokenInput.disabled = Boolean(draft.remove_token);
+      tokenInput.placeholder = draft.hadToken && !draft.remove_token && draft.url.trim() === draft.oldUrl
+        ? "Leave empty to keep saved token"
+        : "";
+    };
+
+    const urlField = field(draft, "url", isNtfy ? "Topic address" : "Address", {
+      idPrefix: "f-edit-",
+      type: "url",
+      inputmode: "url",
+      autocapitalize: "none",
+      placeholder: isNtfy ? "https://ntfy.sh/a-name-nobody-guesses" : "http://homeassistant.lan:8123/api/webhook/…",
+      oninput: updateTokenState,
+    });
+
+    const saveEdit = async (e) => {
+      e.preventDefault();
+      try {
+        buildChannelEdit(draft);
+      } catch (err) {
+        drawSettings(err.message);
+        $("sheet").querySelector(".problem")?.scrollIntoView({ block: "center" });
+        return;
+      }
+      try {
+        await save((x) => { x.channels = applyChannelEdit(x.channels, draft); });
+      } catch (err) {
+        let msg = err.message;
+        if (err.status === 409 && err.refetched && !form.settings.channels.some((x) => x.id === draft.id)) {
+          draft.hadToken = false;
+          draft.oldUrl = "";
+          msg = formatConflictMessage(true, "That channel was removed elsewhere; saving again will add it back.");
+        }
+        drawSettings(msg);
+        $("sheet").querySelector(".problem")?.scrollIntoView({ block: "center" });
+        return;
+      }
+      syncGeneral();
+      view.editing = null;
+      drawSettings();
+      toast("Saved");
+    };
+
+    return h("div", { class: "channel" },
+      h("div", { class: "between" }, h("b", {}, c.name || c.type), h("span", { class: "pill" }, c.type)),
+      h("form", { class: "fields", novalidate: true, onsubmit: saveEdit },
+        field(draft, "name", "Name", { idPrefix: "f-edit-", autocomplete: "off", placeholder: isNtfy ? "My phone" : "Home Assistant" }),
+        urlField,
+        tokenField,
+        draft.hadToken && h("label", { class: "switch" },
+          h("span", {}, "Remove saved token", h("small", {}, "Save without an access token for this channel.")),
+          h("input", {
+            type: "checkbox",
+            checked: draft.remove_token,
+            onchange: (e) => {
+              draft.remove_token = e.target.checked;
+              if (draft.remove_token) {
+                draft.token = "";
+                tokenInput.value = "";
+              }
+              updateTokenState();
+            },
+          })),
+        h("div", { class: "actions" },
+          h("button", { class: "solid", type: "submit" }, "Save"),
+          h("button", { class: "quiet", type: "button", onclick: () => {
+            view.editing = null;
+            drawSettings();
+            $("sheet").querySelector('[data-focus="ch-edit-' + CSS.escape(c.id) + '"]')?.focus();
+          } }, "Cancel"))));
+  };
+
+  const channel = (c, editable) => {
+    if (editable && view.editing?.id === c.id) return channelEditor(c);
+    return h("div", { class: "channel" },
+      h("div", { class: "between" }, h("b", {}, c.name || c.type), h("span", { class: "pill" }, c.type)),
+      h("p", {}, c.url || "Set in sanguine.toml"),
+      editable && c.has_token && h("p", { class: "muted" }, "Access token saved."),
+      can && h("div", { class: "actions" },
+        h("button", { class: "quiet", type: "button", "data-focus": "ch-test-" + c.id, onclick: test(c) }, "Send a test"),
+        editable && h("button", { class: "quiet", type: "button", "data-focus": "ch-edit-" + c.id, onclick: () => startEditChannel(c) }, "Edit"),
+        editable && h("button", { class: "quiet", type: "button", "data-focus": "ch-remove-" + c.id, onclick: () => apply((x) => { x.channels = x.channels.filter((y) => y.id !== c.id); }, (c.name || c.type) + " is removed") }, "Remove")));
+  };
 
   const addChannel = (e) => {
     e.preventDefault();
-    const ready = { ...fresh, name: fresh.name.trim() || (fresh.type === "ntfy" ? "ntfy" : "Webhook"), url: fresh.url.trim() };
-    apply((x) => {
-      x.channels.push(ready);
-      view.next = { channel: blank(fresh.type), adding: false };
-    }, "Added. Send a test to be sure it works.").then(() => {
-      if (!form.settings.channels.some((c) => c.name === ready.name)) return;
-      Object.assign(view, view.next);
-      drawSettings();
+    const ready = buildChannelAdd(fresh);
+    apply((x) => { x.channels.push(ready); }, "Added. Send a test to be sure it works.", () => {
+      view.channel = blank(fresh.type);
+      view.adding = false;
     });
   };
 
   const download = () => {
-    const link = h("a", { href: URL.createObjectURL(new Blob([JSON.stringify(s, null, 2)], { type: "application/json" })), download: "sanguine-settings.json" });
+    const href = URL.createObjectURL(new Blob([JSON.stringify(s, null, 2)], { type: "application/json" }));
+    const link = h("a", { href, download: "sanguine-settings.json" });
     link.click();
-    URL.revokeObjectURL(link.href);
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+    const note = describeBackupDownload(s);
+    view.backupNote = note;
+    drawSettings();
+    toast(note);
   };
 
   const restore = async (e) => {
-    const file = e.target.files[0];
+    const input = e.target;
+    const file = input.files[0];
     if (!file) return;
     let old;
-    try { old = JSON.parse(await file.text()); } catch { drawSettings("That file isn't a sanguine backup."); return; }
-    apply((x) => Object.assign(x, old, { revision: x.revision }), "Restored " + services((old.monitors || []).length));
+    try {
+      old = JSON.parse(await file.text());
+    } catch {
+      input.value = "";
+      drawSettings("That file isn't a sanguine backup.");
+      return;
+    }
+    input.value = "";
+    let prepared;
+    try {
+      prepared = prepareRestore(old, s);
+    } catch (err) {
+      drawSettings(err.message);
+      return;
+    }
+    const note = describeBackupRestore(prepared.settings.monitors.length, prepared.needsToken);
+    await apply(
+      (x) => Object.assign(x, prepared.settings, { revision: x.revision }),
+      note,
+      () => {
+        view.editing = null;
+        view.backupNote = note;
+      }
+    );
   };
 
-  const ntfy = fresh.type === "ntfy", all = [...form.file_channels, ...s.channels];
+  const ntfy = fresh.type === "ntfy", all = [
+    ...form.file_channels.map((c) => channel(c, false)),
+    ...s.channels.map((c) => channel(c, true)),
+  ];
   sheet("Settings", [
     problem && h("p", { class: "problem", role: "alert" }, problem),
     !can && h("p", { class: "problem" }, form.why_not),
@@ -591,70 +986,114 @@ function drawSettings(problem) {
       h("div", {}, h("button", { class: "solid", type: "submit" }, "Save"))),
     h("div", {}, h("h3", {}, "Alerts"),
       !all.length && h("p", { class: "muted gap" }, "Nobody is told about outages yet." + (can ? " Add an ntfy topic to get them on your phone, or a webhook for Home Assistant and others." : "")),
-      all.map(channel),
+      all,
       can && h("details", { open: view.adding, ontoggle: (e) => { view.adding = e.target.open; } }, h("summary", {}, "Add a place to send alerts"),
         h("form", { class: "fields", novalidate: true, onsubmit: addChannel },
-          choose("channel", [["ntfy", "ntfy"], ["webhook", "Webhook"]], fresh.type, (v) => { fresh.type = v; drawSettings(); }),
-          field(fresh, "url", ntfy ? "Topic address" : "Address", { type: "url", inputmode: "url", autocapitalize: "none", placeholder: ntfy ? "https://ntfy.sh/a-name-nobody-guesses" : "http://homeassistant.lan:8123/api/webhook/…" }, ntfy ? "Subscribe to the same topic in the ntfy app." : "It gets a JSON message with POST."),
-          field(fresh, "name", "Name", { autocomplete: "off", placeholder: ntfy ? "My phone" : "Home Assistant" }),
-          field(fresh, "token", "Access token", { type: "password", autocomplete: "off" }, "Only if the place asks for one."),
+          choose("channel", [["ntfy", "ntfy"], ["webhook", "Webhook"]], fresh.type, (v) => { fresh.type = v; drawSettings(); }, false, "Alert type", "ch-type-"),
+          field(fresh, "url", ntfy ? "Topic address" : "Address", { idPrefix: "f-add-", type: "url", inputmode: "url", autocapitalize: "none", placeholder: ntfy ? "https://ntfy.sh/a-name-nobody-guesses" : "http://homeassistant.lan:8123/api/webhook/…" }, ntfy ? "Subscribe to the same topic in the ntfy app." : "It gets a JSON message with POST."),
+          field(fresh, "name", "Name", { idPrefix: "f-add-", autocomplete: "off", placeholder: ntfy ? "My phone" : "Home Assistant" }),
+          field(fresh, "token", "Access token", { idPrefix: "f-add-", type: "password", autocomplete: "off" }, "Only if the place asks for one."),
           h("div", {}, h("button", { class: "solid", type: "submit" }, "Add"))))),
     h("div", {}, h("h3", {}, "This browser"),
       h("label", { class: "switch" }, h("span", {}, "Calm picture", h("small", {}, "Stops the bloodstream from moving. Saves battery too.")),
-        h("input", { type: "checkbox", id: "calm", checked: like.calm, onchange: (e) => { like.calm = e.target.checked; remember(); Scene.calm(like.calm); } }))),
+        h("input", { type: "checkbox", id: "calm", checked: like.calm, onchange: (e) => { like.calm = e.target.checked; remember(); if (typeof Scene !== "undefined") Scene.calm(like.calm); } }))),
     can && h("div", {}, h("h3", {}, "Backup"),
-      h("p", { class: "muted gap" }, "The file holds the services and alerts made here, with the jobs' secret addresses but without access tokens."),
+      h("p", { class: "muted gap" }, "The file holds the services and alerts made here, with the jobs' secret addresses (keep it private) and without access tokens."),
+      view.backupNote && h("p", { class: "notice gap", role: "status" }, view.backupNote),
       h("div", { class: "actions" },
-        h("button", { class: "quiet", type: "button", onclick: download }, "Download"),
-        h("button", { class: "quiet", type: "button", onclick: () => $("restore").click() }, "Restore from a file"),
+        h("button", { class: "quiet", type: "button", "data-focus": "backup-download", onclick: download }, "Download"),
+        h("button", { class: "quiet", type: "button", "data-focus": "backup-restore", onclick: () => $("restore").click() }, "Restore from a file"),
         h("input", { id: "restore", type: "file", accept: ".json,application/json", hidden: true, onchange: restore }))),
     h("div", {}, h("h3", {}, "Keyboard"), h("dl", { class: "keys" },
       [["/", "Find a service"], ["N", "Add a service"], ["S", "Settings"], ["R", "Read again now"], ["Esc", "Close"]].map(([k, t]) => [h("dt", {}, h("kbd", {}, k)), h("dd", {}, t)]))),
-    h("p", { class: "muted" }, "Sanguine " + shot.version + ". Other programs can read ", h("a", { href: "/api/status" }, "/api/status"), " and ", h("a", { href: "/metrics" }, "/metrics"), "."),
+    h("p", { class: "muted" }, "Sanguine " + (shot?.version || "") + ". Other programs can read ", h("a", { href: "/api/status" }, "/api/status"), " and ", h("a", { href: "/metrics" }, "/metrics"), "."),
   ]);
 }
 
 // ---------- keeping up ----------
 
 let timer = 0;
+let refreshSeq = 0;
 
 async function refresh() {
   clearTimeout(timer);
+  const seq = ++refreshSeq;
   try {
-    shot = await api("GET", "/api/status");
+    const nextShot = await api("GET", "/api/status");
+    if (seq !== refreshSeq) return;
+    shot = nextShot;
     offline = false;
   } catch (e) {
+    if (seq !== refreshSeq) return;
     offline = true;
     if (!shot) $("summary").textContent = e.message;
   }
   if (shot) {
     draw();
     // Forms are left alone, so that nothing typed is lost.
-    if ($("sheet").open && view.kind === "detail" && !$("sheet").querySelector("select:focus")) drawDetail();
+    if ($("sheet").open && view?.kind === "detail" && !$("sheet").querySelector("select:focus")) drawDetail();
   }
-  if (!document.hidden) timer = setTimeout(refresh, shot?.waiting ? 3000 : 10000);
+  if (!document.hidden && seq === refreshSeq) timer = setTimeout(refresh, shot?.waiting ? 3000 : 10000);
 }
 
-$("add").addEventListener("click", () => openForm());
-$("settings").addEventListener("click", openSettings);
-$("tools").addEventListener("submit", (e) => e.preventDefault());
-$("search").addEventListener("input", (e) => { words = e.target.value.trim().toLowerCase(); drawList(); });
-$("sort").value = like.sort;
-$("sort").addEventListener("change", (e) => { like.sort = e.target.value; remember(); drawList(); });
-$("sheet").addEventListener("click", (e) => {
-  // A click beside the sheet closes it, unless something typed could be lost.
-  if (e.target !== $("sheet") || view.kind === "form") return;
-  const b = $("sheet").getBoundingClientRect();
-  if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) $("sheet").close();
-});
-$("sheet").addEventListener("close", () => document.body.append($("toasts")));
-addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || $("sheet").open || !shot || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
-  const go = { "/": () => $("search").focus(), n: () => openForm(), s: openSettings, r: () => { refresh(); toast("Read again"); } }[e.key.toLowerCase()];
-  if (go) { e.preventDefault(); go(); }
-});
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+function boot() {
+  words = $("search").value.trim().toLowerCase();
+  $("add").addEventListener("click", () => openForm());
+  $("settings").addEventListener("click", openSettings);
+  $("tools").addEventListener("submit", (e) => e.preventDefault());
+  $("search").addEventListener("input", (e) => { words = e.target.value.trim().toLowerCase(); drawList(); });
+  $("sort").value = like.sort;
+  $("sort").addEventListener("change", (e) => { like.sort = e.target.value; remember(); drawList(); });
+  $("sheet").addEventListener("click", (e) => {
+    // A click beside the sheet closes it, unless something typed could be lost.
+    if (e.target !== $("sheet") || view?.kind === "form") return;
+    if (view?.kind === "settings" && (view.editing || (view.adding && (view.channel.url || view.channel.name || view.channel.token)))) return;
+    const b = $("sheet").getBoundingClientRect();
+    if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) $("sheet").close();
+  });
+  $("sheet").addEventListener("close", () => {
+    if ($("toasts").parentNode !== document.body) document.body.append($("toasts"));
+    view = null;
+    restoreOpener();
+  });
+  addEventListener("keydown", (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || $("sheet").open || !shot || /INPUT|SELECT|TEXTAREA/.test(e.target.tagName)) return;
+    const go = {
+      "/": () => !$("tools").hidden && $("search").focus(),
+      n: () => openForm(),
+      s: openSettings,
+      r: () => refresh().then(() => toast(offline ? "Sanguine didn't answer" : "Read again")),
+    }[e.key.toLowerCase()];
+    if (go) { e.preventDefault(); go(); }
+  });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 
-Scene.start({ canvas: $("scene"), tags: $("tags"), hint: $("hint"), calm: like.calm, pick: openDetail });
-refresh();
-api("GET", "/api/settings").then((f) => { form = f; }, () => {});
+  if (typeof Scene !== "undefined") {
+    Scene.start({ canvas: $("scene"), tags: $("tags"), hint: $("hint"), calm: like.calm, pick: openDetail });
+  }
+  refresh();
+  api("GET", "/api/settings").then((f) => {
+    if (!form) {
+      form = f;
+      if ($("sheet").open && view?.kind === "detail") drawDetail();
+    }
+  }, () => {});
+}
+
+if (typeof document !== "undefined" && $("add")) boot();
+
+if (typeof module === "object" && module.exports) {
+  module.exports = {
+    slug,
+    channelId,
+    validateBackup,
+    prepareRestore,
+    describeBackupDownload,
+    describeBackupRestore,
+    buildChannelAdd,
+    channelTokenHelp,
+    buildChannelEdit,
+    applyChannelEdit,
+    formatConflictMessage,
+  };
+}

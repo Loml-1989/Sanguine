@@ -13,5 +13,6 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 256m
+    stop_grace_period: 30s
 volumes:
   data:
