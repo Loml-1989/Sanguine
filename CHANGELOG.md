@@ -11,4 +11,4 @@
 - Self-hosted ntfy and JSON webhook notifications with a persistent retry outbox.
 - JSON status API (`/api/status`), Prometheus metrics (`/metrics`), health endpoint (`/healthz`), `--check`, and `--healthcheck`.
 - Container image (`Dockerfile`), Docker Compose setup (`compose.yaml`), and systemd service unit (`deploy/sanguine.service`).
-- GitHub Actions CI, tagged release workflow, Dependabot configuration, and issue templates.
+- GitHub Actions CI, tagged release workflow, and issue templates.
