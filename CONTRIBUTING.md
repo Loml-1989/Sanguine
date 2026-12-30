@@ -10,7 +10,7 @@
 ## Checks before opening a pull request
 
 ```sh
-blood pkg fetch --frozen
+blood pkg fetch
 blood check --frozen
 blood test --frozen
 (cd scene && blood test --frozen)

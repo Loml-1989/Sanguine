@@ -52,7 +52,7 @@ You need Linux (x86-64 or arm64) or macOS on Apple Silicon, and Clang 16 or newe
 sh tools/install-blood.sh                  # Blood 0.0.26, into ~/.blood (Linux)
 export PATH="$HOME/.blood/bin:$PATH"
 tools/build-scene.sh                       # optional: the drop as WebAssembly
-blood pkg lock
+blood pkg fetch
 blood build sanguine.main -o ./sanguine
 ./sanguine
 ```

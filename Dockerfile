@@ -5,7 +5,8 @@ COPY tools/install-blood.sh tools/
 RUN sh tools/install-blood.sh
 ENV PATH="/root/.blood/bin:${PATH}" BLOOD_CPU=generic
 COPY package.* ./
-RUN blood pkg fetch --frozen
+# The packages must be those in package.lock.
+RUN cp package.lock /tmp/lock && blood pkg fetch && cmp package.lock /tmp/lock
 COPY src src
 COPY scene scene
 COPY tools/build-scene.sh tools/
