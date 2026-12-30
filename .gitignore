@@ -1,0 +1,6 @@
+/sanguine
+/data/
+/sanguine.toml
+/.env
+*.o
+.blood/

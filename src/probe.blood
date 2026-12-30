@@ -1,0 +1,119 @@
+/// Checks one service over the network and says in plain words what is wrong with it.
+namespace sanguine
+
+/// How much of an answer to read when looking for a keyword.
+priv const MAX_ANSWER_BYTES: u64 = 1_048_576
+
+/// Many public sites refuse a client that doesn't say what it is.
+priv const USER_AGENT: str = "sanguine/$VERSION (uptime monitor)"
+
+/// Runs the check of `m` once.
+pub fn probe(m: Monitor) -> Outcome needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let reason = match m.kind {
+        .Http => http_fault(m),
+        .Tcp => tcp_fault(m),
+        .Push => "",
+    }
+    let ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+    Outcome { ok: reason.is_empty(), ms, reason: move reason }
+}
+
+priv fn page_request(url: str, limit_ms: u64) -> http.ClientRequest fails { http.InvalidHeader } {
+    http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+        .with_max_response_bytes(MAX_ANSWER_BYTES)
+        .with_header("User-Agent", USER_AGENT)?
+}
+
+/// Whether `host` is on a private network, as routers and home servers are.
+priv fn is_inside(host: str) -> bool needs { http.HostLookup } {
+    // A name that can't be found fails the check itself, which says so.
+    let addrs = http.HostLookup.resolve(host) catch { _ => return false }
+    for addr in addrs {
+        if http.is_private(addr) { return true }
+    }
+    false
+}
+
+/// What is wrong with the answer to a `GET` of the monitor's URL, or nothing. The time limit covers
+/// every redirect together.
+///
+/// A public site can't redirect the check into the home network, where a `GET` might do something.
+priv fn http_fault(m: Monitor) -> str needs { http.Client, http.HostLookup, std.sys.Clock } {
+    let url = http.parse_url(m.target) catch { http.BadUrl { .. } => return "the URL is not valid" }
+    let inside = is_inside(url.host)
+    let start = std.sys.Clock.now()
+    let hops: u64 = 0
+    loop {
+        let spent_ms = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+        if spent_ms >= m.timeout_ms { return "timed out while following redirects" }
+        let ask = page_request(http.url_text(url), m.timeout_ms - spent_ms) catch { _ => return "the request could not be made" }
+        let answer = http.Client.execute(ask) catch {
+            http.ClientError.Request { kind, .. } => return request_fault(kind),
+            http.ClientError.Response { status, kind, .. } => return match kind {
+                // The service answered; the page is only longer than this program cares to read.
+                .BodyTooLarge { .. } => answer_fault(m, status.to_u64(), ""),
+                _ => "the answer was not valid HTTP",
+            },
+        }
+        let place = answer.header("Location") ?? ""
+        if m.redirects == 0 || !http.is_redirect(answer.status) || place.is_empty() {
+            return answer_fault(m, answer.status.to_u64(), std.text.from_utf8_lossy(answer.body.view_of()))
+        }
+        if hops == m.redirects { return "redirected more than $hops times" }
+        let next = http.resolve_location(url, place) catch { _ => return "sent a redirect to an address that is not valid" }
+        if url.scheme is http.Scheme.Https && next.scheme is http.Scheme.Http { return "redirected to a page without encryption" }
+        if !inside && is_inside(next.host) { return "redirected to a private address" }
+        url = move next
+        hops += 1
+    }
+}
+
+/// Judges a whole answer by its status and the keyword.
+pub fn answer_fault(m: Monitor, status: u64, body: str) -> str {
+    if status < m.status_min || status > m.status_max { return "answered with status $status" }
+    if !m.keyword.is_empty() && !body.contains(m.keyword) { return "the answer didn't contain \"${m.keyword}\"" }
+    ""
+}
+
+/// Never repeats the URL: it may hold a password, and these words go to notification services.
+priv fn request_fault(e: http.RequestError) -> str {
+    match e {
+        .Timeout { phase } => match phase {
+            .Connect => "timed out while connecting",
+            _ => "timed out waiting for an answer",
+        },
+        .Dns { .. } => "the name could not be found",
+        .Connect { .. } => "refused or could not reach the connection",
+        .Tls { kind, .. } => match kind {
+            .Expired => "the certificate has expired",
+            .UnknownCa => "the certificate is from an unknown authority",
+            .HostnameMismatch => "the certificate is for another name",
+            .BadCert => "the certificate is not valid",
+            .Handshake | .Protocol => "the secure connection failed; the server may not offer TLS 1.3",
+            _ => "the secure connection failed",
+        },
+        .InvalidUrl { .. } => "the URL is not valid",
+        .Cancelled => "the check was stopped",
+        _ => "the connection broke",
+    }
+}
+
+/// What stops a TCP connection to the monitor's port, or nothing.
+priv fn tcp_fault(m: Monitor) -> str needs { http.HostLookup, std.sys.Net } {
+    let hosts = http.HostLookup.resolve(m.target) catch { _ => return "the name could not be found" }
+    let addrs = std.sys.SocketAddr.from_dns(hosts, m.port) catch { _ => return "the name has no usable address" }
+    let limit = std.os.Timespec { sec: (m.timeout_ms / 1000).to_i64(), nsec: 0 }
+    let fault = "the name has no address"
+    for addr in addrs {
+        match move (try std.sys.Net.connect(addr, .Some(limit))) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return ""
+            },
+            .Err(e) => fault = if e.kind is .TimedOut { "timed out while connecting" } else { e.kind.message() },
+        }
+    }
+    fault
+}

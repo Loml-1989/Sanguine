@@ -1,0 +1,559 @@
+/// One drop of blood, floating with nothing to hold it. It is made of 900 particles that push apart
+/// when crowded and cling when loose, so it splashes, stretches, tears and heals like a liquid. The
+/// services are red cells afloat on it; around one that is down, the blood clots.
+///
+/// The page owns the memory and lends two slices on every call: `w` holds the numbers below, `g` is
+/// scratch space for finding neighbours. The page only draws what it finds in `w`.
+///
+/// This file is also translated line by line into `web/pulse.js` by `tools/scene.py`, for browsers
+/// and builds without the WebAssembly. To keep that possible it sticks to plain functions over
+/// numbers: no structs, no tuples, no whole-number division.
+namespace pulse
+
+// What `w` holds. First the state of the whole scene.
+pub const TIME: u64 = 0
+pub const LEFT: u64 = 1
+pub const RIGHT: u64 = 2
+pub const BOTTOM: u64 = 3
+pub const TOP: u64 = 4
+pub const FINGER: u64 = 5     // 0 away, 1 brushing past, 2 holding on
+pub const FINGER_X: u64 = 6
+pub const FINGER_Y: u64 = 7
+pub const FINGER_VX: u64 = 8
+pub const FINGER_VY: u64 = 9
+pub const BEAT: u64 = 10      // how hard the heart pushes right now, 0 to 1
+pub const CELLS: u64 = 11
+pub const NEXT_JET: u64 = 12
+pub const JETS: u64 = 13
+pub const MIDDLE_X: u64 = 14    // where most of the blood is
+pub const MIDDLE_Y: u64 = 15
+pub const HEADER: u64 = 16
+
+// Then the particles: x, y, z, clotted, velocity, and where they were a step ago.
+pub const PARTICLES: u64 = 900
+pub const PER_PARTICLE: u64 = 10
+
+// Then the cells: x, y, z, size, velocity, health, and the way home from the middle of the drop.
+pub const CELLS_AT: u64 = 9016
+pub const MAX_CELLS: u64 = 18
+pub const PER_CELL: u64 = 12
+pub const TOTAL: u64 = 9232
+
+pub const UP: f32 = 0.0
+pub const DOWN: f32 = 1.0
+pub const RESTING: f32 = 2.0
+
+// The neighbour grid: boxes as wide as a particle can feel.
+const REACH: f32 = 0.3
+const GX: u64 = 24
+const GY: u64 = 20
+const GZ: u64 = 12
+const BOXES: u64 = 5760
+pub const SCRATCH: u64 = 7561    // one start per box and one past the end, then box and order lists
+
+const STEP: f32 = 0.016666
+const REST: f32 = 4.4            // the crowding a particle is happy with
+const FASTEST: f32 = 9.0
+
+fn limit(x: f32, lo: f32, hi: f32) -> f32 {
+    if x > lo { if x < hi { x } else { hi } } else { lo }
+}
+
+/// The same "random" number between 0 and 1 for the same two inputs.
+fn chance(a: f32, b: f32) -> f32 {
+    let x: f32 = std.f32.sin(a * 12.9898 + b * 78.233) * 437.585
+    x - std.f32.floor(x)
+}
+
+/// A soft bump: 1 at the middle, 0 from `reach` on.
+fn bump(d2: f32, reach: f32) -> f32 {
+    let q: f32 = 1.0 - d2 / (reach * reach)
+    if q > 0.0 { q * q } else { 0.0 }
+}
+
+/// Two pushes and a rest, like a heart.
+fn heart(t: f32) -> f32 {
+    let q: f32 = t / 1.25
+    let p: f32 = q - std.f32.floor(q)
+    let a: f32 = (p - 0.12) / 0.055
+    let b: f32 = (p - 0.36) / 0.065
+    std.f32.exp(-a * a) + 0.55 * std.f32.exp(-b * b)
+}
+
+fn box_of(x: f32, lo: f32, count: f32) -> u64 {
+    let q: f32 = limit((x - lo) / REACH, 0.0, count - 1.0)
+    q.to_u64()
+}
+
+/// Sorts the particles into boxes, so that each only has to look at those nearby.
+fn sort_boxes(w: [f32], mut g: [u32]) {
+    let boxes: u64 = BOXES + 1
+    let order: u64 = boxes + PARTICLES
+    for b in 0..boxes { g[b] = 0 }
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let bx: u64 = box_of(w[p], -3.6, 24.0)
+        let by: u64 = box_of(w[p + 1], -3.0, 20.0)
+        let bz: u64 = box_of(w[p + 2], -1.8, 12.0)
+        let b: u64 = (bz * GY + by) * GX + bx
+        g[boxes + i] = b.to_u32()
+        g[b] += 1
+    }
+    let sum: u32 = 0
+    for b in 0..boxes {
+        sum += g[b]
+        g[b] = sum
+    }
+    for i in 0..PARTICLES {
+        let b: u64 = g[boxes + i].to_u64()
+        g[b] -= 1
+        let at: u64 = g[b].to_u64()
+        g[order + at] = i.to_u32()
+    }
+}
+
+/// Moves crowded particles apart and lonely ones together, in pairs, so that nothing is gained or
+/// lost. (Clavet, Beaudoin and Poulin, "Particle-based Viscoelastic Fluid Simulation", 2005.)
+fn relax(mut w: [f32], g: [u32]) {
+    let boxes: u64 = BOXES + 1
+    let order: u64 = boxes + PARTICLES
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let x: f32 = w[p]
+        let y: f32 = w[p + 1]
+        let z: f32 = w[p + 2]
+        let bx: u64 = box_of(x, -3.6, 24.0)
+        let by: u64 = box_of(y, -3.0, 20.0)
+        let bz: u64 = box_of(z, -1.8, 12.0)
+        let x0: u64 = if bx > 0 { bx - 1 } else { 0 }
+        let y0: u64 = if by > 0 { by - 1 } else { 0 }
+        let z0: u64 = if bz > 0 { bz - 1 } else { 0 }
+        let x1: u64 = if bx + 2 < GX { bx + 2 } else { GX }
+        let y1: u64 = if by + 2 < GY { by + 2 } else { GY }
+        let z1: u64 = if bz + 2 < GZ { bz + 2 } else { GZ }
+        // First how crowded it is here, then the push that follows from it.
+        let crowd: f32 = 0.0
+        let close: f32 = 0.0
+        for cz in z0..z1 {
+            for cy in y0..y1 {
+                let row: u64 = (cz * GY + cy) * GX
+                let first: u64 = g[row + x0].to_u64()
+                let last: u64 = g[row + x1].to_u64()
+                for k in first..last {
+                    let j: u64 = g[order + k].to_u64()
+                    if j == i { continue }
+                    let q: u64 = HEADER + j * PER_PARTICLE
+                    let dx: f32 = w[q] - x
+                    let dy: f32 = w[q + 1] - y
+                    let dz: f32 = w[q + 2] - z
+                    let d2: f32 = dx * dx + dy * dy + dz * dz
+                    if d2 < REACH * REACH {
+                        let near: f32 = 1.0 - std.f32.sqrt(d2) / REACH
+                        crowd += near * near
+                        close += near * near * near
+                    }
+                }
+            }
+        }
+        let press: f32 = limit((crowd - REST) * 0.0016, -0.0035, 0.012)
+        let shove: f32 = close * 0.0034
+        let mx: f32 = 0.0
+        let my: f32 = 0.0
+        let mz: f32 = 0.0
+        for cz in z0..z1 {
+            for cy in y0..y1 {
+                let row: u64 = (cz * GY + cy) * GX
+                let first: u64 = g[row + x0].to_u64()
+                let last: u64 = g[row + x1].to_u64()
+                for k in first..last {
+                    let j: u64 = g[order + k].to_u64()
+                    if j == i { continue }
+                    let q: u64 = HEADER + j * PER_PARTICLE
+                    let dx: f32 = w[q] - x
+                    let dy: f32 = w[q + 1] - y
+                    let dz: f32 = w[q + 2] - z
+                    let d2: f32 = dx * dx + dy * dy + dz * dz
+                    if d2 < REACH * REACH {
+                        let d: f32 = std.f32.sqrt(d2) + 0.00001
+                        let near: f32 = 1.0 - d / REACH
+                        let move_by: f32 = (press * near + shove * near * near) * 0.5 / d
+                        w[q] += dx * move_by
+                        w[q + 1] += dy * move_by
+                        w[q + 2] += dz * move_by
+                        mx -= dx * move_by
+                        my -= dy * move_by
+                        mz -= dz * move_by
+                    }
+                }
+            }
+        }
+        w[p] += mx
+        w[p + 1] += my
+        w[p + 2] += mz
+    }
+}
+
+/// The forces that act from afar: the pull that keeps the drop together, the heart, the finger.
+fn pull(mut w: [f32]) {
+    let t: f32 = w[TIME]
+    let beat: f32 = w[BEAT]
+    let finger: f32 = w[FINGER]
+    let fx: f32 = w[FINGER_X]
+    let fy: f32 = w[FINGER_Y]
+    let fvx: f32 = limit(w[FINGER_VX], -6.0, 6.0)
+    let fvy: f32 = limit(w[FINGER_VY], -6.0, 6.0)
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let x: f32 = w[p]
+        let y: f32 = w[p + 1]
+        let z: f32 = w[p + 2]
+        let r: f32 = std.f32.sqrt(x * x + y * y + z * z) + 0.001
+        // Weightless blood has only itself to fall towards.
+        let inward: f32 = -3.0 * limit(r, 0.0, 1.3) / r
+        let push: f32 = beat * 4.2 * limit(r, 0.0, 1.0) / r
+        if r > 1.25 { push = 0.0 }
+        let ax: f32 = x * (inward + push)
+        let ay: f32 = y * (inward + push)
+        let az: f32 = z * (inward + push) * 1.15
+        // It turns slowly, and never sits quite still.
+        ax += z * 0.55 + 0.35 * std.f32.sin(y * 2.3 + t * 0.9)
+        az -= x * 0.55
+        ay += 0.35 * std.f32.sin(x * 2.1 - t * 0.7)
+        if finger > 0.0 {
+            let dx: f32 = fx - x
+            let dy: f32 = fy - y
+            let d2: f32 = dx * dx + dy * dy
+            if finger > 1.5 {
+                // Holding on: the blood climbs towards the finger and follows it.
+                let grip: f32 = bump(d2, 0.95)
+                ax += (dx * 42.0 - w[p + 4] * 3.0 + fvx * 3.0) * grip
+                ay += (dy * 42.0 - w[p + 5] * 3.0 + fvy * 3.0) * grip
+                az += (0.55 - z) * 9.0 * grip
+            } else {
+                // Brushing past: it parts and is dragged along.
+                let near: f32 = bump(d2, 0.55)
+                ax += (fvx * 7.0 - dx * 16.0) * near
+                ay += (fvy * 7.0 - dy * 16.0) * near
+            }
+        }
+        // A clot is stiff.
+        let hold: f32 = 0.992 - 0.10 * w[p + 3]
+        w[p + 4] = limit((w[p + 4] + ax * STEP) * hold, -FASTEST, FASTEST)
+        w[p + 5] = limit((w[p + 5] + ay * STEP) * hold, -FASTEST, FASTEST)
+        w[p + 6] = limit((w[p + 6] + az * STEP) * hold, -FASTEST, FASTEST)
+    }
+}
+
+/// Now and then a strong beat throws a string of drops, which circle and fall back in.
+fn jet(mut w: [f32]) {
+    if w[TIME] < w[NEXT_JET] { return }
+    w[JETS] += 1.0
+    let n: f32 = w[JETS]
+    w[NEXT_JET] = w[TIME] + 2.5 + 2.5 * chance(n, 1.0)
+    let a: f32 = 6.2832 * chance(n, 2.0)
+    let ux: f32 = std.f32.cos(a) * 0.92
+    let uy: f32 = std.f32.sin(a) * 0.92
+    let turn: f32 = if chance(n, 3.0) > 0.5 { 1.0 } else { -1.0 }
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let along: f32 = w[p] * ux + w[p + 1] * uy + w[p + 2] * 0.38
+        if along < 0.55 { continue }
+        let r2: f32 = w[p] * w[p] + w[p + 1] * w[p + 1] + w[p + 2] * w[p + 2]
+        let aside: f32 = r2 - along * along
+        let force: f32 = bump(aside, 0.34) * (2.2 + 2.6 * chance(i.to_f32(), n))
+        w[p + 4] += (ux - uy * turn * 0.75) * force
+        w[p + 5] += (uy + ux * turn * 0.75) * force
+        w[p + 6] += 0.3 * force
+    }
+}
+
+/// Blood that touches a cell flows around it, and it rides on the blood in turn.
+fn float_cells(mut w: [f32]) {
+    let count: u64 = cell_count(w)
+    let t: f32 = w[TIME]
+    let sway: f32 = 0.30 * std.f32.sin(t * 0.31)
+    let nod: f32 = 0.16 * std.f32.sin(t * 0.23 + 1.0)
+    let mx: f32 = 0.0
+    let my: f32 = 0.0
+    for i in 0..PARTICLES {
+        // Clots dissolve slowly once nothing keeps them.
+        let p: u64 = HEADER + i * PER_PARTICLE
+        w[p + 3] = w[p + 3] * 0.988
+        mx += w[p]
+        my += w[p + 1]
+    }
+    w[MIDDLE_X] += (mx / 900.0 - w[MIDDLE_X]) * 0.12
+    w[MIDDLE_Y] += (my / 900.0 - w[MIDDLE_Y]) * 0.12
+    for k in 0..count {
+        let c: u64 = CELLS_AT + k * PER_CELL
+        let x: f32 = w[c]
+        let y: f32 = w[c + 1]
+        let z: f32 = w[c + 2]
+        let size: f32 = w[c + 3]
+        let is_down: bool = w[c + 7] == DOWN
+        let sx: f32 = 0.0
+        let sy: f32 = 0.0
+        let sz: f32 = 0.0
+        let touching: f32 = 0.001
+        let room: f32 = size * 0.78
+        for i in 0..PARTICLES {
+            let p: u64 = HEADER + i * PER_PARTICLE
+            let dx: f32 = w[p] - x
+            let dy: f32 = w[p + 1] - y
+            let dz: f32 = (w[p + 2] - z) * 1.5
+            let d2: f32 = dx * dx + dy * dy + dz * dz
+            let feel: f32 = bump(d2, size + 0.25)
+            if feel > 0.0 {
+                sx += w[p + 4] * feel
+                sy += w[p + 5] * feel
+                sz += w[p + 6] * feel
+                touching += feel
+                if d2 < room * room {
+                    let d: f32 = std.f32.sqrt(d2) + 0.0001
+                    let out: f32 = (room - d) / d * 0.35
+                    w[p] += dx * out
+                    w[p + 1] += dy * out
+                    w[p + 2] += dz * out
+                }
+            }
+            if is_down {
+                let crust: f32 = bump(d2, size + 0.62)
+                w[p + 3] += (1.0 - w[p + 3]) * limit(crust * 2.2, 0.0, 1.0) * 0.14
+                // What has clotted sticks to the cell instead of flowing on.
+                let cling: f32 = limit(crust * 2.0, 0.0, 1.0) * w[p + 3] * 0.10
+                w[p] += (w[c + 4] - w[p + 4]) * STEP * cling
+                w[p + 1] += (w[c + 5] - w[p + 5]) * STEP * cling
+            }
+        }
+        // Home is a place on the skin of the drop that sways with it.
+        let hx: f32 = w[c + 8]
+        let hy: f32 = w[c + 9]
+        let hz: f32 = w[c + 10]
+        let beat: f32 = 1.06 + 0.07 * w[BEAT]
+        let gx: f32 = w[MIDDLE_X] + (hx * std.f32.cos(sway) + hz * std.f32.sin(sway)) * beat
+        let gz: f32 = (hz * std.f32.cos(sway) - hx * std.f32.sin(sway)) * beat + 0.10
+        let gy: f32 = w[MIDDLE_Y] + (hy * std.f32.cos(nod) + 0.4 * hz * std.f32.sin(nod)) * beat
+        let ax: f32 = (gx - x) * 26.0 + (sx / touching - w[c + 4]) * 5.0
+        let ay: f32 = (gy - y) * 26.0 + (sy / touching - w[c + 5]) * 5.0
+        let az: f32 = (gz - z) * 26.0 + (sz / touching - w[c + 6]) * 5.0
+        if w[FINGER] > 0.0 && !is_down {
+            let dx: f32 = w[FINGER_X] - x
+            let dy: f32 = w[FINGER_Y] - y
+            let near: f32 = bump(dx * dx + dy * dy, 0.9)
+            let pulls: f32 = if w[FINGER] > 1.5 { 30.0 } else { 0.0 }
+            ax += dx * pulls * near
+            ay += dy * pulls * near
+        }
+        // Cells keep out of each other's way.
+        for m in 0..count {
+            if m == k { continue }
+            let o: u64 = CELLS_AT + m * PER_CELL
+            let dx: f32 = x - w[o]
+            let dy: f32 = y - w[o + 1]
+            let d: f32 = std.f32.sqrt(dx * dx + dy * dy) + 0.001
+            let apart: f32 = (size + w[o + 3]) * 0.98 - d
+            if apart > 0.0 {
+                ax += dx / d * apart * 90.0
+                ay += dy / d * apart * 90.0
+            }
+        }
+        w[c + 4] = limit((w[c + 4] + ax * STEP) * 0.93, -FASTEST, FASTEST)
+        w[c + 5] = limit((w[c + 5] + ay * STEP) * 0.93, -FASTEST, FASTEST)
+        w[c + 6] = limit((w[c + 6] + az * STEP) * 0.93, -FASTEST, FASTEST)
+        w[c] = limit(x + w[c + 4] * STEP, w[LEFT] + size, w[RIGHT] - size)
+        w[c + 1] = limit(y + w[c + 5] * STEP, w[BOTTOM] + size, w[TOP] - size)
+        w[c + 2] = limit(z + w[c + 6] * STEP, -0.4, 1.4)
+    }
+}
+
+fn cell_count(w: [f32]) -> u64 {
+    let n: f32 = limit(w[CELLS], 0.0, 18.0)
+    n.to_u64()
+}
+
+fn ready(w: [f32], g: [u32]) -> bool { w.len() >= TOTAL && g.len() >= SCRATCH }
+
+/// How many numbers the page has to lend.
+@export("pulse_total")
+pub fn total() -> u32 { TOTAL.to_u32() }
+
+@export("pulse_scratch")
+pub fn scratch() -> u32 { SCRATCH.to_u32() }
+
+/// Fills the drop. The particles start in a loose ball and settle by themselves.
+@export("pulse_start")
+pub fn start(mut w: [f32]) {
+    if w.len() < TOTAL { return }
+    for i in 0..TOTAL { w[i] = 0.0 }
+    w[LEFT] = -2.0
+    w[RIGHT] = 2.0
+    w[BOTTOM] = -1.5
+    w[TOP] = 1.5
+    w[NEXT_JET] = 3.0
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let n: f32 = i.to_f32() + 0.5
+        // Evenly over a ball: the golden angle around, equal shares outwards.
+        let up: f32 = 1.0 - 2.0 * chance(n, 4.0)
+        let ring: f32 = std.f32.sqrt(1.0 - up * up)
+        let out: f32 = 0.95 * std.f32.pow(n / 900.0, 0.3333)
+        w[p] = std.f32.cos(n * 2.399963) * ring * out
+        w[p + 1] = up * out
+        w[p + 2] = std.f32.sin(n * 2.399963) * ring * out
+    }
+}
+
+/// The edges of the picture, which the blood sloshes against.
+@export("pulse_bounds")
+pub fn bounds(mut w: [f32], left: f32, right: f32, bottom: f32, top: f32) {
+    if w.len() < TOTAL { return }
+    w[LEFT] = limit(left, -3.5, -0.5)
+    w[RIGHT] = limit(right, 0.5, 3.5)
+    w[BOTTOM] = limit(bottom, -2.9, -0.5)
+    w[TOP] = limit(top, 0.5, 2.9)
+}
+
+/// Says how many cells there are, and gives each a place spread evenly over the front of the drop.
+@export("pulse_cells")
+pub fn cells(mut w: [f32], count: u32) {
+    if w.len() < TOTAL { return }
+    let before: u64 = cell_count(w)
+    w[CELLS] = limit(count.to_f32(), 0.0, 18.0)
+    let n: u64 = cell_count(w)
+    let shown: f32 = limit(w[CELLS], 1.0, 18.0)
+    for k in 0..n {
+        let c: u64 = CELLS_AT + k * PER_CELL
+        let i: f32 = k.to_f32()
+        let out: f32 = 0.86 * std.f32.sqrt((i + 0.35) / shown)
+        if n == 1 { out = 0.0 }
+        let a: f32 = i * 2.399963 + 0.6
+        w[c + 3] = limit(0.62 / std.f32.sqrt(shown), 0.15, 0.36) * (0.92 + 0.16 * chance(i, 5.0))
+        w[c + 8] = std.f32.cos(a) * out
+        w[c + 9] = std.f32.sin(a) * out
+        w[c + 10] = std.f32.sqrt(1.0 - out * out)
+        if k >= before {
+            w[c] = w[c + 8]
+            w[c + 1] = w[c + 9]
+            w[c + 2] = w[c + 10]
+        }
+    }
+}
+
+/// Tells how a service is. Coming back up is worth a splash.
+@export("pulse_health")
+pub fn health(mut w: [f32], cell: u32, state: f32) {
+    if w.len() < TOTAL { return }
+    let k: u64 = cell.to_u64()
+    if k >= cell_count(w) { return }
+    let c: u64 = CELLS_AT + k * PER_CELL
+    let was: f32 = w[c + 7]
+    w[c + 7] = state
+    let x: f32 = w[c]
+    let y: f32 = w[c + 1]
+    if was == DOWN && state == UP { splash(mut w, x, y, 1.0) }
+}
+
+/// Where the finger is, how fast it moves, and whether it holds on (2), brushes past (1) or left (0).
+@export("pulse_finger")
+pub fn finger(mut w: [f32], mode: f32, x: f32, y: f32, vx: f32, vy: f32) {
+    if w.len() < TOTAL { return }
+    w[FINGER] = mode
+    w[FINGER_X] = limit(x, -4.0, 4.0)
+    w[FINGER_Y] = limit(y, -4.0, 4.0)
+    w[FINGER_VX] = limit(vx, -9.0, 9.0)
+    w[FINGER_VY] = limit(vy, -9.0, 9.0)
+}
+
+/// Something hits the blood at x, y: a crown of drops flies up and the skin caves in.
+@export("pulse_splash")
+pub fn splash(mut w: [f32], x: f32, y: f32, force: f32) {
+    if w.len() < TOTAL { return }
+    let hard: f32 = limit(force, 0.0, 2.0)
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let dx: f32 = w[p] - x
+        let dy: f32 = w[p + 1] - y
+        let d2: f32 = dx * dx + dy * dy
+        let near: f32 = bump(d2, 0.72) * hard
+        if near <= 0.0 { continue }
+        let d: f32 = std.f32.sqrt(d2) + 0.05
+        let luck: f32 = 0.30 + chance(i.to_f32(), w[TIME]) * 1.5
+        w[p + 4] += dx / d * near * 5.2 * luck
+        w[p + 5] += dy / d * near * 5.2 * luck
+        // The front of the drop is blown towards the viewer, the rest is pushed in.
+        w[p + 6] += if w[p + 2] > 0.25 { near * 2.6 * luck } else { -near * 1.6 }
+    }
+    for k in 0..cell_count(w) {
+        let c: u64 = CELLS_AT + k * PER_CELL
+        let dx: f32 = w[c] - x
+        let dy: f32 = w[c + 1] - y
+        let near: f32 = bump(dx * dx + dy * dy, 0.95) * hard
+        w[c + 4] += dx * near * 9.0
+        w[c + 5] += dy * near * 9.0
+        w[c + 6] += near * 1.5
+    }
+}
+
+/// A sixtieth of a second passes.
+@export("pulse_step")
+pub fn step(mut w: [f32], mut g: [u32]) {
+    if !ready(w, g) { return }
+    w[TIME] += STEP
+    w[BEAT] = heart(w[TIME])
+    pull(mut w)
+    jet(mut w)
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        w[p + 7] = w[p]
+        w[p + 8] = w[p + 1]
+        w[p + 9] = w[p + 2]
+        w[p] += w[p + 4] * STEP
+        w[p + 1] += w[p + 5] * STEP
+        w[p + 2] += w[p + 6] * STEP
+    }
+    sort_boxes(w, mut g)
+    relax(mut w, g)
+    float_cells(mut w)
+    // The speed is whatever the particle ended up moving; the edges give some of it back.
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        w[p + 4] = limit((w[p] - w[p + 7]) / STEP, -FASTEST, FASTEST)
+        w[p + 5] = limit((w[p + 1] - w[p + 8]) / STEP, -FASTEST, FASTEST)
+        w[p + 6] = limit((w[p + 2] - w[p + 9]) / STEP, -FASTEST, FASTEST)
+        if w[p] < w[LEFT] {
+            w[p] = w[LEFT]
+            w[p + 4] = std.f32.abs(w[p + 4]) * 0.4
+        }
+        if w[p] > w[RIGHT] {
+            w[p] = w[RIGHT]
+            w[p + 4] = -std.f32.abs(w[p + 4]) * 0.4
+        }
+        if w[p + 1] < w[BOTTOM] {
+            w[p + 1] = w[BOTTOM]
+            w[p + 5] = std.f32.abs(w[p + 5]) * 0.4
+        }
+        if w[p + 1] > w[TOP] {
+            w[p + 1] = w[TOP]
+            w[p + 5] = -std.f32.abs(w[p + 5]) * 0.4
+        }
+        w[p + 2] = limit(w[p + 2], -1.5, 1.5)
+    }
+}
+
+/// The compiler keeps in the .wasm only what can be reached from here.
+@export("pulse_root")
+pub fn root(connect: u32) -> u32 {
+    if connect == 1 {
+        let w: [f32; 32] = [0.0; 32]
+        let g: [u32; 4] = [0; 4]
+        start(mut w)
+        bounds(mut w, 0.0, 0.0, 0.0, 0.0)
+        cells(mut w, 0)
+        health(mut w, 0, 0.0)
+        finger(mut w, 0.0, 0.0, 0.0, 0.0, 0.0)
+        splash(mut w, 0.0, 0.0, 0.0)
+        step(mut w, mut g)
+        return total() + scratch()
+    }
+    0
+}

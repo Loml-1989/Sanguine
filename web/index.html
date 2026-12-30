@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#1c050a">
+<meta name="robots" content="noindex">
+<title>Sanguine</title>
+<link rel="icon" id="favicon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8C8.6 6.6 4.8 10.6 4.8 15a7.2 7.2 0 0 0 14.4 0c0-4.4-3.8-8.4-7.2-13.2Z"/></svg><span id="title">Sanguine</span></a>
+  <button class="solid" id="add" type="button">Add service</button>
+  <button class="round" id="settings" type="button" aria-label="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.5" cy="7" r="2.5"/><circle cx="8.5" cy="17" r="2.5"/></svg></button>
+</header>
+<section class="vessel">
+  <canvas id="scene" aria-hidden="true"></canvas>
+  <div id="tags" aria-hidden="true"></div>
+  <p id="hint" aria-hidden="true">Tap it, or hold and pull</p>
+  <div class="verdict">
+    <h1 id="headline">Taking the pulse</h1>
+    <p id="summary" role="status"></p>
+  </div>
+</section>
+<main>
+  <form class="tools" id="tools" role="search">
+    <input id="search" type="search" placeholder="Find a service" aria-label="Find a service" autocomplete="off" enterkeyhint="search">
+    <div class="chips" id="chips" role="group" aria-label="Show"></div>
+    <label class="sort"><span>Order</span><select id="sort"><option value="own">As listed</option><option value="slow">Slowest first</option><option value="uptime">Lowest uptime</option><option value="name">By name</option></select></label>
+  </form>
+  <div id="list"></div>
+  <section id="events" hidden><h2>Recent outages</h2><ol></ol></section>
+</main>
+<footer id="foot"></footer>
+<dialog id="sheet" aria-labelledby="sheet-title"></dialog>
+<div id="toasts" role="status"></div>
+<noscript>The dashboard needs JavaScript. The same information is at <a href="/api/status">/api/status</a>.</noscript>
+<script src="/scene.js" defer></script>
+<script src="/app.js" defer></script>
+</body>
+</html>

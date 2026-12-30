@@ -1,0 +1,175 @@
+namespace sanguine
+
+priv fn small_world() -> World {
+    let site = Monitor { id: "wiki", name: "Wiki \"home\"", target: "http://wiki.lan/health", retries: 0, keyword: "ready" }
+    let push = Monitor { id: "backup", name: "Backup", kind: Kind.Push, token: "0123456789abcdef" }
+    World.new(Plan { monitors: [site, push] }, [], 0)
+}
+
+/// A dashboard that may be changed, since it is only open to this machine.
+priv fn at_home() -> Config { Config { data_dir: "/data" } }
+
+priv const HERE: str = "Host: 127.0.0.1:8420\r\n"
+priv const CHANGE: str = "Host: localhost\r\nX-Sanguine: 1\r\nContent-Type: application/json\r\n"
+
+test "the pages are served with a strict policy" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null, Registry.Live(small_world(), Settings {}) } {
+        provide { App.Dashboard(at_home()) } {
+            for path in ["/", "/app.js", "/scene.js", "/pulse.js", "/style.css", "/icon.svg", "/api/status", "/metrics", "/healthz"] {
+                let r = http.call(.Get, path, HERE)
+                assert r.status == 200
+                assert (r.header("Content-Security-Policy") ?? "").contains("default-src 'none'")
+            }
+            assert http.call(.Get, "/nope", HERE).status == 404
+            assert http.call(.Post, "/api/status", HERE).status == 405
+        }
+    }
+}
+
+test "a password guards everything but health and pushes" {
+    let login = login_for("admin", "hunter2")
+    assert login == "Basic YWRtaW46aHVudGVyMg=="
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null, Registry.Live(small_world(), Settings {}) } {
+        provide { App.Dashboard(Config { addr: http.ANY_ADDR, password: "hunter2" }) } {
+            for path in ["/", "/app.js", "/api/status", "/api/settings", "/metrics"] {
+                assert http.call(.Get, path).status == 401
+                assert http.call(.Get, path, "Authorization: Basic d3Jvbmc6d3Jvbmc=").status == 401
+                assert http.call(.Get, path, "Authorization: $login").status == 200
+            }
+            assert http.call(.Get, "/healthz").status == 200
+            assert http.call(.Post, "/api/push/0123456789abcdef").status == 200
+            assert http.call(.Post, "/api/push/0123456789abcdeX").status == 404
+        }
+    }
+}
+
+test "metrics escape names" {
+    let w = small_world()
+    let _ = w.settle(0, Outcome { ok: true, ms: 7 }, 0, 0)
+    let text = metrics_text(w.snapshot(0))
+    assert text.contains("sanguine_up{id=\"wiki\",name=\"Wiki \\\"home\\\"\",group=\"\"} 1\n")
+    assert text.contains("sanguine_response_milliseconds{id=\"wiki\",")
+    assert !text.contains("id=\"backup\"")
+}
+
+test "an answer is judged by status and keyword" {
+    let m = Monitor { id: "a", name: "A", keyword: "ready" }
+    assert answer_fault(m, 200, "all ready") == ""
+    assert answer_fault(m, 200, "starting") == "the answer didn't contain \"ready\""
+    assert answer_fault(m, 503, "ready") == "answered with status 503"
+}
+
+test "an http check reads the real answer" {
+    let m = Monitor { id: "wiki", name: "Wiki", target: "http://wiki.lan/health", keyword: "ready" }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, http.LiteralLookup, std.sys.Net.Live } {
+        http.ClientStubCtrl.on_get("/health", 200, "ready")
+        assert probe(m).ok
+    }
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, http.LiteralLookup, std.sys.Net.Live } {
+        http.ClientStubCtrl.on_get("/health", 502, "bad gateway")
+        assert probe(m).reason == "answered with status 502"
+    }
+}
+
+/// Names ending in `.lan` are at home and all others are public.
+priv layer HomeNames: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host.ends_with(".lan") { ["192.168.1.1"] } else { ["1.1.1.1"] }
+    }
+}
+
+priv fn redirect(from: str, to: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Location", to)?
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Url(from.clone()), 301, move headers, []))
+}
+
+/// What a check of `url` says, following up to `redirects`.
+priv fn fault_at(url: str, redirects: u64) -> str needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Clock } {
+    probe(Monitor { id: "a", name: "A", target: url.clone(), redirects }).reason
+}
+
+test "redirects are followed, but not into the home network" {
+    provide { http.Client.Stub(.empty()), HomeNames, std.sys.Clock.Fixed, std.sys.Net.Live } {
+        redirect("http://example.com/", "https://www.example.com/start")?
+        http.ClientStubCtrl.on(.Get, .Url("https://www.example.com/start"), 200, "hello")
+        redirect("https://loop.com/", "/")?
+        redirect("https://plain.com/", "http://plain.com/")?
+        redirect("https://sly.com/", "https://router.lan/reboot")?
+        redirect("http://nas.lan/", "http://nas.lan/login")?
+        http.ClientStubCtrl.on(.Get, .Url("http://nas.lan/login"), 200, "hello")
+
+        assert fault_at("http://example.com/", 5) == ""
+        assert fault_at("http://example.com/", 0) == ""
+        assert fault_at("https://loop.com/", 3) == "redirected more than 3 times"
+        assert fault_at("https://plain.com/", 5) == "redirected to a page without encryption"
+        assert fault_at("https://sly.com/", 5) == "redirected to a private address"
+        assert fault_at("http://nas.lan/", 5) == ""
+    }
+}
+
+test "history is kept on disk and a damaged file is set aside" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null } {
+        assert load_history("/data")?.is_empty()
+        let w = small_world()
+        let _ = w.settle(0, Outcome { ok: true, ms: 7 }, 0, 0)
+        save_history("/data", w.save_text(0, 0, true) ?? "")
+        assert load_history("/data")?[0].health == Health.Up
+        std.sys.write_text("/data/state.json", "{ half a fi")?
+        assert load_history("/data")?.is_empty()
+        assert std.sys.Fs.read_text("/data/state.json.damaged-0")? == "{ half a fi"
+    }
+}
+
+test "settings made on the dashboard are checked, saved and used" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null, Registry.Live(World.new(Plan {}, [], 0), Settings {}) } {
+        std.sys.Fs.make_dir_all("/data")?
+        provide { App.Dashboard(at_home()) } {
+            let good = std.json.encode(Settings { monitors: [MonitorForm { name: "Site", url: "https://a.com" }] })
+            assert http.call(.Put, "/api/settings", CHANGE, good).status == 200
+            assert Registry.snapshot(0).monitors[0].id == "site"
+            assert load_settings("/data", Settings {})?.revision == 1
+
+            // The first change made this one stale.
+            assert http.call(.Put, "/api/settings", CHANGE, good).status == 409
+            let bad = std.json.encode(Settings { revision: 1, monitors: [MonitorForm { name: "Site", url: "a.com" }] })
+            assert http.call(.Put, "/api/settings", CHANGE, bad).status == 422
+            assert http.call(.Put, "/api/settings", CHANGE, "{").status == 422
+            assert Registry.snapshot(0).monitors.len() == 1
+
+            assert http.call(.Post, "/api/monitors/site/pause", CHANGE).status == 204
+            assert Registry.snapshot(0).paused == 1
+            assert http.call(.Post, "/api/monitors/site/mute/60", CHANGE).status == 204
+            assert Registry.snapshot(0).monitors[0].muted_until == 3600
+            assert http.call(.Post, "/api/monitors/nobody/pause", CHANGE).status == 404
+            assert http.call(.Post, "/api/monitors/site/explode", CHANGE).status == 404
+        }
+    }
+}
+
+test "other web pages can't use the dashboard" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null, Registry.Live(small_world(), Settings {}) } {
+        provide { App.Dashboard(at_home()) } {
+            // A form or a script elsewhere can't send the header.
+            assert http.call(.Post, "/api/monitors/wiki/pause", HERE).status == 403
+            // Neither can it read anything through a name of its own that points here.
+            assert http.call(.Get, "/api/status", "Host: evil.example\r\n").status == 403
+        }
+    }
+    let config = Config { hosts: ["status.lan"] }
+    for host in ["localhost", "localhost:8420", "127.0.0.1:8420", "192.168.1.5", "[::1]:8420", "Status.lan:80"] {
+        assert is_known_host(config, host)
+    }
+    for host in ["", "evil.example", "localhost.evil.example", "127.0.0.1.evil.example"] {
+        assert !is_known_host(config, host)
+    }
+}
+
+test "without a password, settings can be changed on this machine only" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null, Registry.Live(small_world(), Settings {}) } {
+        provide { App.Dashboard(Config { addr: http.ANY_ADDR }) } {
+            assert http.call(.Get, "/api/status", HERE).status == 200
+            assert http.call(.Post, "/api/monitors/wiki/pause", "Host: 192.168.1.5\r\nX-Sanguine: 1\r\n").status == 403
+        }
+    }
+}

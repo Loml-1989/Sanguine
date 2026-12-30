@@ -1,0 +1,4 @@
+/// scene/pulse.blood as WebAssembly, in base64. Written by `tools/build-scene.sh`; empty until then.
+namespace sanguine
+
+pub const PULSE_WASM: str = ""

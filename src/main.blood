@@ -1,0 +1,153 @@
+/// `sanguine`: watches services at home and on the internet and shows them on a dashboard.
+namespace sanguine
+
+pub const VERSION: str = "0.2.0"
+priv const DEFAULT_FILE: str = "sanguine.toml"
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(last_wins: true, default: "sanguine.toml", value_name: "FILE", help: "the settings file")
+    config: str,
+    @cli.Command(help: "check the settings file and stop")
+    check: bool,
+    @cli.Command(help: "ask a running sanguine whether it works and stop, for container health checks")
+    healthcheck: bool,
+}
+
+/// Why the program can't start, in a sentence.
+priv struct Stop { message: str }
+
+/// The wall clock in Unix seconds.
+pub fn wall_s() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000_000 }
+}
+
+/// The monotonic clock in milliseconds.
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Writes `text` to stderr with the time in front.
+pub fn log_line(text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let at = std.time.Timestamp { ns: (wall_s() * 1_000_000_000).to_i64() }
+    std.sys.Stdio.eprintln("${std.time.format_rfc3339(at)} $text")
+}
+
+/// Reads the settings file. Without one the defaults do, and everything is set up on the dashboard.
+priv fn read_config(path: str) -> Config needs { std.sys.Fs, std.sys.Env } fails { Stop } {
+    if path == DEFAULT_FILE && !(std.sys.Fs.exists(path) ?? true) { return Config {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Stop { message: "can't read $path: ${kind.message()}" },
+        std.Malformed { .. } => fail Stop { message: "$path isn't UTF-8 text" },
+    }
+    parse_config(text) catch {
+        ConfigError { message } => fail Stop { message: "$path: $message" },
+    }
+}
+
+/// Runs checks until `stop` is set. Several of these run side by side and share the work.
+pub fn work(stop: std.sync.Atomic<bool>, dir: str)
+    needs { Registry, http.Client, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    while !stop.load(std.sync.Ordering.Acquire) {
+        let todo = Registry.claim(now_ms(), wall_s())
+        for notice in todo.notices { announce(Registry.channels(), notice) }
+        if todo.test is .Some(channel) { Registry.tested(channel.id, send_test(channel, wall_s()), wall_s()) }
+        if Registry.save_text(now_ms(), wall_s(), false) is .Some(text) { save_history(dir, text) }
+        let .Some(job) = todo.job else {
+            std.sys.Clock.sleep(std.time.millis(250))
+            continue
+        }
+        let outcome = probe(job.monitor)
+        // Stopping cuts checks short, which says nothing about the services.
+        if stop.load(std.sync.Ordering.Acquire) { return }
+        if Registry.finish(job, outcome, now_ms(), wall_s()) is .Some(notice) { announce(Registry.channels(), notice) }
+    }
+}
+
+/// Watches and serves until Ctrl-C or a stop signal, then saves.
+priv fn run(config: Config) -> u8
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
+    fails { Stop }
+{
+    let saved = load_history(config.data_dir) catch { StoreError { message } => fail Stop { message } }
+    let settings = load_settings(config.data_dir, Settings { show_targets: config.show_targets }) catch {
+        StoreError { message } => fail Stop { message },
+    }
+    let plan = plan_of(config, settings) catch { ConfigError { message } => fail Stop { message } }
+    // Watching for signals starts before any other thread does, so that none of them takes one.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "can't watch for signals: $e" } }
+    defer signals.close() ?? ()
+    let listener = http.listen_on(config.addr, config.port) catch {
+        e => fail Stop { message: "can't listen on port ${config.port}: $e" },
+    }
+    defer { std.sys.Net.close(move listener) ?? () }
+
+    let dir = config.data_dir.clone()
+    let workers = config.workers
+    log_line("sanguine $VERSION watches ${plan.monitors.len()} services; the dashboard is on port ${config.port}")
+    if config.addr != http.LOOPBACK && config.password.is_empty() {
+        log_line("note: anyone on your network can open the dashboard, because no password is set; it can't be used to change settings until one is")
+    }
+
+    let world = World.new(move plan, saved.view_of(), wall_s())
+    provide { Registry.Live(move world, move settings) } {
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let fault: str = scope {
+            let watching = fork {
+                std.tasks.parallel_for(workers, { _ => work(stop, dir) })
+            }
+            let options = http.ServeOptions { max_conns: 256, config: http.Config { max_body: 1_048_576, idle_ms: 30_000 } }
+            let why: str = provide { App.Dashboard(config.clone()) } {
+                try {
+                    http.serve_on_signals(listener, signals, options, { _ => .Continue })?
+                    ""
+                } catch {
+                    std.sys.IoError { kind, .. } => "the dashboard stopped: ${kind.message()}",
+                    _ => "the dashboard's routes clash",
+                }
+            }
+            stop.store(true, std.sync.Ordering.Release)
+            // Saved before the workers wind down: a slow check may outlast a container's patience.
+            if Registry.save_text(now_ms(), wall_s(), true) is .Some(text) { save_history(dir, text) }
+            watching.cancel()
+            why
+        }
+        if !fault.is_empty() { fail Stop { message: move fault } }
+    }
+    log_line("stopped")
+    0
+}
+
+/// Asks the program that runs with `config` whether it works.
+priv fn ask_health(config: Config) -> u8 needs { http.Client } {
+    let host = if config.addr == http.ANY_ADDR { "127.0.0.1" } else { std.sys.Ipv4Addr.from_bits(config.addr).text() }
+    let ask = http.ClientRequest.get("http://$host:${config.port}/healthz")
+        .with_timeout(http.ClientTimeout { total_ms: 3000 })
+    let ok = match (try http.Client.execute(ask)) {
+        .Ok(answer) => answer.is_ok(),
+        .Err(_) => false,
+    }
+    if ok { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    // Services at home often speak plain HTTP on private addresses, which the client refuses by default.
+    let policy = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.ClientFetch(policy) } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("sanguine", VERSION)? } catch { u => return cli.report(u) }
+        try {
+            let config = read_config(args.config)?
+            if args.healthcheck { return ask_health(config) }
+            if args.check {
+                std.sys.Stdio.eprintln("${args.config} is fine: ${config.monitors.len()} monitors, ${config.channels.len()} notification channels")
+                return 0
+            }
+            run(config)?
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("sanguine: $message")
+                1
+            },
+        }
+    }
+}

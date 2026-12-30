@@ -1,0 +1,205 @@
+namespace sanguine
+
+priv fn web(name: str, depends_on: str = "", retries: u64 = 2) -> Monitor {
+    Monitor { id: slug(name), name: name.clone(), target: "http://x", retries, depends_on: depends_on.clone() }
+}
+
+priv fn world_of(move monitors: Vec<Monitor>) -> World {
+    World.new(Plan { monitors: move monitors }, [], 1000)
+}
+
+priv const GOOD: Outcome = Outcome { ok: true, ms: 12 }
+priv fn bad() -> Outcome { Outcome { ok: false, ms: 3, reason: "answered with status 500" } }
+
+test "one lost packet is not an outage" {
+    let w = world_of([web("NAS")])
+    assert w.settle(0, GOOD, 0, 1000) is .None
+    assert w.settle(0, bad(), 60_000, 1060) is .None
+    assert w.settle(0, GOOD, 70_000, 1070) is .None
+    let shot = w.snapshot(1070)
+    assert shot.up == 1 && shot.monitors[0].uptime == .Some(10_000)
+    assert shot.monitors[0].outages.is_empty()
+}
+
+test "an outage starts at its first failure, alerts once and ends once" {
+    let w = world_of([web("NAS")])
+    let _ = w.settle(0, GOOD, 0, 1000)
+    assert w.settle(0, bad(), 60_000, 1060) is .None
+    assert w.settle(0, bad(), 70_000, 1070) is .None
+    let .Some(down) = w.settle(0, bad(), 80_000, 1080) else { assert false; return }
+    assert !down.up && down.sentence() == "NAS is down: answered with status 500"
+    assert w.settle(0, bad(), 140_000, 1140) is .None
+    let shot = w.snapshot(1140)
+    assert shot.down == 1 && shot.monitors[0].outages == [Outage { start: 1060, end: 0, reason: "answered with status 500" }]
+    let .Some(up) = w.settle(0, GOOD, 200_000, 1360) else { assert false; return }
+    assert up.up && up.down_s == 300 && up.sentence() == "NAS is up again after 5 min"
+    assert w.snapshot(1360).monitors[0].outages[0].end == 1360
+}
+
+test "a failure is looked at again sooner" {
+    let w = world_of([web("NAS")])
+    let late: Vec<Notice> = []
+    assert w.claim(0, 1000, mut late) is .Some(_)
+    // A worker has it, so nobody else gets it.
+    assert w.claim(0, 1000, mut late) is .None
+    let _ = w.settle(0, bad(), 0, 1000)
+    assert w.claim(9_999, 1010, mut late) is .None
+    assert w.claim(10_000, 1010, mut late) is .Some(_)
+    let _ = w.settle(0, GOOD, 10_000, 1010)
+    assert w.claim(69_999, 1070, mut late) is .None
+    assert w.claim(70_000, 1070, mut late) is .Some(_)
+}
+
+test "a service behind a dead router stays quiet until the router is back" {
+    let w = world_of([web("Router", retries: 0), web("Wiki", "router", 0)])
+    assert w.settle(0, bad(), 0, 1000) is .Some(_)
+    assert w.settle(1, bad(), 0, 1001) is .None
+    assert w.settle(1, bad(), 60_000, 1061) is .None
+    assert w.settle(0, GOOD, 60_000, 1062) is .Some(_)
+    // Still down although the router works, so now it is news.
+    let .Some(n) = w.settle(1, bad(), 120_000, 1121) else { assert false; return }
+    assert n.id == "wiki" && !n.up
+}
+
+test "a service that came back with its router says nothing" {
+    let w = world_of([web("Router", retries: 0), web("Wiki", "router", 0)])
+    let _ = w.settle(0, bad(), 0, 1000)
+    let _ = w.settle(1, bad(), 0, 1001)
+    let _ = w.settle(0, GOOD, 60_000, 1062)
+    assert w.settle(1, GOOD, 60_000, 1063) is .None
+}
+
+test "sites that notice a dead connection first wait for it to be checked" {
+    let w = world_of([web("Internet"), web("Site", "internet", 0)])
+    let _ = w.settle(0, GOOD, 0, 1000)
+    let _ = w.settle(1, GOOD, 0, 1000)
+    let late: Vec<Notice> = []
+    // The site fails while the connection was last seen working, so the connection is due at once.
+    assert w.settle(1, bad(), 5_000, 1005) is .None
+    let .Some(first) = w.claim(5_000, 1005, mut late) else { assert false; return }
+    assert first.id == "internet"
+    // One failure isn't an outage yet, but it is reason enough to wait.
+    assert w.settle(0, bad(), 6_000, 1006) is .None
+    assert w.settle(1, bad(), 15_000, 1015) is .None
+    assert w.settle(0, bad(), 16_000, 1016) is .None
+    let .Some(n) = w.settle(0, bad(), 26_000, 1026) else { assert false; return }
+    assert n.id == "internet"
+    assert w.settle(1, bad(), 27_000, 1027) is .None
+}
+
+test "a site that fails alone alerts once the connection is known to work" {
+    let w = world_of([web("Internet"), web("Site", "internet", 0)])
+    let _ = w.settle(0, GOOD, 0, 1000)
+    assert w.settle(1, bad(), 5_000, 1005) is .None
+    assert w.settle(0, GOOD, 6_000, 1006) is .None
+    let .Some(n) = w.settle(1, bad(), 15_000, 1015) else { assert false; return }
+    assert n.id == "site" && !n.up
+}
+
+test "a push that is late is an outage" {
+    let m = Monitor { id: "backup", name: "Backup", kind: Kind.Push, token: "0123456789abcdef", interval_s: 100, grace_s: 20 }
+    let w = world_of([m])
+    let late: Vec<Notice> = []
+    assert w.claim(0, 1100, mut late) is .None && late.is_empty()
+    assert w.snapshot(1100).waiting == 1
+    assert !w.beat("0123456789abcdeX", 1100)
+    assert w.beat("0123456789abcdef", 1100)
+    let _ = w.claim(1_000, 1101, mut late)
+    assert w.snapshot(1101).up == 1
+    let _ = w.claim(200_000, 1220, mut late)
+    assert late.is_empty()
+    let _ = w.claim(300_000, 1221, mut late)
+    assert late.len() == 1 && late[0].sentence() == "Backup is down: no report for 2 min"
+    let _ = w.beat("0123456789abcdef", 1300)
+    let _ = w.claim(300_001, 1300, mut late)
+    assert late.len() == 2 && late[1].up
+}
+
+test "history survives a restart without a second alert" {
+    let first = world_of([web("NAS", retries: 0)])
+    let _ = first.settle(0, bad(), 0, 1000)
+    let .Some(text) = first.save_text(0, 1000, true) else { assert false; return }
+    let saved = std.json.decode<Saved>(text)?
+    assert saved.version == SAVED_VERSION
+    let second = World.new(Plan { monitors: [web("NAS", retries: 0)] }, saved.monitors.view_of(), 5000)
+    assert second.settle(0, bad(), 0, 5000) is .None
+    let .Some(up) = second.settle(0, GOOD, 60_000, 5060) else { assert false; return }
+    assert up.up && up.down_s == 4060
+}
+
+test "history stays small" {
+    let w = world_of([web("NAS", retries: 0)])
+    for i in 0..400u64 {
+        let _ = w.settle(0, if i % 2 == 0 { bad() } else { GOOD.clone() }, i * 1000, i * 86_400)
+    }
+    let m = w.snapshot(0).monitors[0].clone()
+    assert m.samples.len() == 60 && m.days.len() == 90 && m.outages.len() == 20
+}
+
+test "addresses and tokens stay out of the snapshot" {
+    let hidden = world_of([Monitor { id: "a", name: "A", target: "http://user:pass@a.lan" }])
+    assert !std.json.encode(hidden.snapshot(0)).contains("a.lan")
+    let push = world_of([Monitor { id: "b", name: "B", kind: Kind.Push, token: "0123456789abcdef" }])
+    assert !std.json.encode(push.snapshot(0)).contains("0123456789abcdef")
+}
+
+test "time reads like speech" {
+    assert span_text(45) == "45 s" && span_text(300) == "5 min"
+    assert span_text(7500) == "2 h 5 min" && span_text(200_000) == "2 days"
+}
+
+test "a check of old settings is dropped, and history survives new ones" {
+    let w = world_of([web("NAS", retries: 0)])
+    let _ = w.settle(0, GOOD, 0, 1000)
+    let late: Vec<Notice> = []
+    let .Some(job) = w.claim(60_000, 1060, mut late) else { assert false; return }
+    let changed = web("NAS", retries: 0)
+    changed.target = "http://y"
+    w.apply(Plan { monitors: [changed, web("New")] }, 1061)
+    assert w.finish(job, bad(), 61_000, 1061) is .None
+    let shot = w.snapshot(1061)
+    assert shot.up == 1 && shot.waiting == 1 && shot.monitors[0].samples.len() == 1
+    // Both are due at once: one is new and the other's settings changed.
+    assert w.claim(61_000, 1061, mut late) is .Some(_)
+    assert w.claim(61_000, 1061, mut late) is .Some(_)
+}
+
+test "a check under way outlasts a change to something else" {
+    let w = world_of([web("NAS", retries: 0)])
+    let late: Vec<Notice> = []
+    let .Some(job) = w.claim(0, 1000, mut late) else { assert false; return }
+    w.apply(Plan { monitors: [web("NAS", retries: 0), web("New")] }, 1001)
+    assert w.finish(job, bad(), 1_000, 1001) is .Some(_)
+}
+
+test "a paused monitor is left alone" {
+    let w = world_of([web("NAS")])
+    let _ = w.settle(0, GOOD, 0, 1000)
+    let late: Vec<Notice> = []
+    assert w.act("nas", Action.Pause, 1001)
+    assert w.claim(900_000, 1900, mut late) is .None
+    let shot = w.snapshot(1900)
+    assert shot.paused == 1 && shot.up == 0 && shot.monitors[0].paused
+    assert w.act("nas", Action.Resume, 1901)
+    assert w.claim(901_000, 1901, mut late) is .Some(_)
+    assert !w.act("nobody", Action.Pause, 1902)
+}
+
+test "a mute holds an alert back until it ends" {
+    let w = world_of([web("NAS", retries: 0)])
+    let _ = w.act("nas", Action.MuteUntil(2000), 1000)
+    assert w.settle(0, bad(), 0, 1000) is .None
+    assert w.settle(0, bad(), 60_000, 1999) is .None
+    assert w.settle(0, bad(), 120_000, 2060) is .Some(_)
+}
+
+test "a channel is tested once and remembers how it went" {
+    let phone = Channel { id: "phone", name: "Phone", kind: ChannelKind.Ntfy, url: "http://ntfy.lan/a" }
+    let w = World.new(Plan { monitors: [web("NAS")], channels: [phone] }, [], 1000)
+    assert !w.ask_test("nobody", 1000)
+    assert w.ask_test("phone", 1000)
+    assert w.next_test() is .Some(_)
+    assert w.next_test() is .None
+    w.tested("phone", "the name could not be found", 1002)
+    assert w.snapshot(1002).tests == [TestResult { channel: "phone", asked: 1000, at: 1002, fault: "the name could not be found" }]
+}

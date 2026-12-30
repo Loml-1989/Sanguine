@@ -1,0 +1,71 @@
+/// Keeps the history in one JSON file. Writes replace the file in one step and reach the disk
+/// before they count, so a power cut leaves the old file or the new one, never half of each.
+namespace sanguine
+
+priv const STATE_FILE: str = "state.json"
+priv const SETTINGS_FILE: str = "settings.json"
+
+/// Why the history can't be read or kept.
+pub struct StoreError {
+    pub message: str,
+}
+
+pub fn state_path(dir: str) -> str { std.path.join(dir, STATE_FILE) }
+
+/// Reads the saved history from `dir`, making the folder on the first run.
+///
+/// A file that can't be understood is moved aside, not overwritten, and the history starts anew.
+pub fn load_history(dir: str) -> Vec<History> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { StoreError } {
+    let path = state_path(dir)
+    let there = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail StoreError { message: "can't use the data folder $dir: $e" },
+    }
+    if !there { return [] }
+
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail StoreError { message: "can't read $path: ${kind.message()}" },
+        std.Malformed { .. } => "",
+    }
+    if (try std.json.decode<Saved>(text)) is .Ok(saved) {
+        if saved.version == SAVED_VERSION { return saved.monitors.clone() }
+        fail StoreError { message: "$path was written by another version of sanguine (format ${saved.version})" }
+    }
+
+    let aside = "$path.damaged-${wall_s()}"
+    std.sys.Fs.rename(path, aside) catch {
+        e => fail StoreError { message: "$path is damaged and can't be moved aside: $e" },
+    }
+    log_line("$path was damaged; it is now $aside and the history starts anew")
+    []
+}
+
+/// Writes `text` as the saved history. A failure is logged and the next save tries again.
+pub fn save_history(dir: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    std.sys.write_text(state_path(dir), text) catch {
+        e => log_line("could not save the history: $e"),
+    }
+}
+
+/// The settings made on the dashboard, or `fallback` before there are any.
+///
+/// Damaged settings stop the program: starting without them would leave services unwatched.
+pub fn load_settings(dir: str, fallback: Settings) -> Settings needs { std.sys.Fs } fails { StoreError } {
+    let path = std.path.join(dir, SETTINGS_FILE)
+    let there = std.sys.Fs.exists(path) catch { e => fail StoreError { message: "can't look for $path: $e" } }
+    if !there { return fallback.clone() }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail StoreError { message: "can't read $path: ${kind.message()}" },
+        std.Malformed { .. } => fail StoreError { message: "$path is damaged; repair it, or move it away to start anew" },
+    }
+    std.json.decode<Settings>(text) catch {
+        e => fail StoreError { message: "$path is damaged ($e); repair it, or move it away to start anew" },
+    }
+}
+
+/// Writes the dashboard's settings, which hold secrets: a new file is readable by its owner alone.
+pub fn save_settings(dir: str, settings: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(dir, SETTINGS_FILE), std.json.encode(settings))?
+}

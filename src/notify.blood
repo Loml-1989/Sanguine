@@ -1,0 +1,83 @@
+/// Sends alerts to the places named in the settings. Nothing is sent anywhere else.
+namespace sanguine
+
+/// What a webhook receives.
+@derive(std.Json)
+priv struct WebhookBody {
+    title: str,
+    message: str,
+    /// The monitor's `id`; empty for a test alert.
+    monitor: str,
+    status: str,
+    reason: str,
+    down_seconds: u64,
+    at: u64,
+}
+
+priv const TRIES: u64 = 3
+priv const SEND_LIMIT_MS: u64 = 10_000
+
+priv fn Notice.heading(n: Notice) -> str {
+    if n.id.is_empty() { return "Test alert" }
+    if n.up { "Recovered" } else { "Service down" }
+}
+
+/// One line for people, such as `NAS is down: timed out while connecting`.
+pub fn Notice.sentence(n: Notice) -> str {
+    if n.id.is_empty() { return "This is a test. Alerts from sanguine arrive here." }
+    if n.up { return "${n.name} is up again after ${span_text(n.down_s)}" }
+    "${n.name} is down: ${n.reason}"
+}
+
+priv fn channel_request(c: Channel, n: Notice) -> http.ClientRequest fails { http.InvalidHeader } {
+    let blank = http.ClientRequest.post(c.url)
+        .with_timeout(http.ClientTimeout { total_ms: SEND_LIMIT_MS })
+        .with_max_response_bytes(65_536)
+    let filled = match c.kind {
+        .Ntfy => blank.with_text_body(n.sentence())
+            .with_header("Title", n.heading())?
+            .with_header("Priority", if n.up { "default" } else { "high" })?
+            .with_header("Tags", if n.up { "white_check_mark" } else { "drop_of_blood" })?,
+        .Webhook => blank.with_json(WebhookBody {
+            title: n.heading(),
+            message: n.sentence(),
+            monitor: n.id.clone(),
+            status: if n.up { "up" } else { "down" },
+            reason: n.reason.clone(),
+            down_seconds: n.down_s,
+            at: n.at,
+        }),
+    }
+    if c.bearer.is_empty() { return filled }
+    filled.with_bearer(c.bearer)?
+}
+
+/// Sends `n` through `c` once. Answers what went wrong, or nothing.
+priv fn send_once(c: Channel, n: Notice) -> str needs { http.Client } {
+    let ask = channel_request(c, n) catch { _ => return "its token can't be sent as a header" }
+    let answer = http.Client.execute(ask) catch {
+        http.ClientError.Request { kind, .. } => return request_fault(kind),
+        http.ClientError.Response { .. } => return "the answer was not valid",
+    }
+    if answer.is_ok() { "" } else { "it answered with status ${answer.status}" }
+}
+
+/// Sends a test alert through `c`. Answers what went wrong, or nothing.
+pub fn send_test(c: Channel, now_s: u64) -> str needs { http.Client } {
+    send_once(c, Notice { id: "", name: "Test alert", up: true, reason: "", down_s: 0, at: now_s })
+}
+
+/// Sends `n` to every channel, trying each up to three times. A channel that stays broken is
+/// logged and doesn't hold up the others.
+pub fn announce(channels: [Channel], n: Notice) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    log_line(n.sentence())
+    for i in 0..channels.len() {
+        let fault = ""
+        for attempt in 0..TRIES {
+            if attempt > 0 { std.sys.Clock.sleep(std.time.seconds(2)) }
+            fault = send_once(channels[i], n)
+            if fault.is_empty() { break }
+        }
+        if !fault.is_empty() { log_line("could not send to ${channels[i].name}: $fault") }
+    }
+}

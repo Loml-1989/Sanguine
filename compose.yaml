@@ -1,0 +1,17 @@
+# Before `docker compose up -d`: cp deploy/docker.toml sanguine.toml, and put SANGUINE_PASSWORD=... in .env
+services:
+  sanguine:
+    build: .
+    restart: unless-stopped
+    ports: ["8420:8420"]
+    environment:
+      SANGUINE_PASSWORD: ${SANGUINE_PASSWORD:?put SANGUINE_PASSWORD=... in a file called .env}
+    volumes:
+      - ./sanguine.toml:/config/sanguine.toml:ro
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+volumes:
+  data:

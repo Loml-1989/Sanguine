@@ -1,0 +1,548 @@
+/// The settings and their rules. They come from two places: `sanguine.toml`, which only its owner
+/// can change, and the dashboard, which keeps its own in [[Settings]]. Both are written as forms, and
+/// [[plan_of]] turns every form into a checked [[Monitor]] or [[Channel]], or refuses it with a
+/// sentence that names the mistake.
+namespace sanguine
+
+/// How a monitor learns whether its service is up.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Asks a URL and judges the answer.
+    Http,
+    /// Opens a TCP connection and closes it.
+    Tcp,
+    /// Waits for the service to report in, for cron jobs and backups.
+    Push,
+}
+
+/// The name of `k` in the settings file and the API.
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Http => "http",
+        .Tcp => "tcp",
+        .Push => "push",
+    }
+}
+
+/// One service to watch.
+@derive(Eq)
+pub struct Monitor {
+    /// Names the monitor's saved history, so renaming a monitor with a fixed `id` keeps it.
+    pub id: str,
+    pub name: str,
+    pub group: str = "",
+    pub kind: Kind = Kind.Http,
+    /// The URL of an HTTP monitor or the host of a TCP one.
+    pub target: str = "",
+    pub port: u16 = 0,
+    pub interval_s: u64 = 60,
+    pub timeout_ms: u64 = 10_000,
+    /// How many failures in a row to forgive before calling the service down.
+    pub retries: u64 = 2,
+    pub status_min: u64 = 200,
+    pub status_max: u64 = 399,
+    /// How many redirects to follow; 0 judges the redirect itself.
+    pub redirects: u64 = 5,
+    /// Text an HTTP answer must contain; empty to accept any.
+    pub keyword: str = "",
+    /// The secret in a push monitor's address.
+    pub token: str = "",
+    /// How late a push may be before the monitor is down.
+    pub grace_s: u64 = 30,
+    /// The `id` of a monitor that, while down, silences this one's alerts.
+    pub depends_on: str = "",
+    /// Whether it comes from `sanguine.toml`, so that the dashboard can't change it.
+    pub locked: bool = false,
+}
+
+/// What a notification channel speaks.
+@derive(Copy, Eq)
+pub enum ChannelKind {
+    /// A topic on an ntfy server.
+    Ntfy,
+    /// Any URL that takes a JSON `POST`.
+    Webhook,
+}
+
+/// One place to send alerts to.
+pub struct Channel {
+    pub id: str,
+    pub name: str,
+    pub kind: ChannelKind,
+    pub url: str,
+    /// Sent as `Authorization: Bearer`; empty for none.
+    pub bearer: str = "",
+}
+
+/// A monitor as people write it, in `sanguine.toml` or on the dashboard.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct MonitorForm {
+    pub id: str = "",
+    pub name: str,
+    pub group: str = "",
+    @std.Json(rename: "type") pub kind: str = "http",
+    pub url: str = "",
+    pub host: str = "",
+    pub port: u64 = 0,
+    pub interval: u64 = 60,
+    pub timeout: u64 = 10,
+    pub retries: u64 = 2,
+    pub status: str = "200-399",
+    pub keyword: str = "",
+    pub redirects: u64 = 5,
+    pub token: str = "",
+    pub grace: u64 = 30,
+    pub depends_on: str = "",
+}
+
+/// A notification channel as people write it.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct ChannelForm {
+    pub id: str = "",
+    pub name: str = "",
+    @std.Json(rename: "type") pub kind: str,
+    pub url: str,
+    /// Never sent to the dashboard, which sees `has_token` instead.
+    pub token: str = "",
+    /// Whether there is a token. Sent back with an empty `token`, it keeps the one on file.
+    pub has_token: bool = false,
+}
+
+/// What the dashboard can change, and the format of `settings.json`.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Settings {
+    pub version: u64 = 1,
+    /// Goes up with every change, so that two open dashboards can't undo each other's.
+    pub revision: u64 = 0,
+    pub title: str = "",
+    pub show_targets: bool = false,
+    pub monitors: Vec<MonitorForm> = [],
+    pub channels: Vec<ChannelForm> = [],
+}
+
+/// What `sanguine.toml` says.
+pub struct Config {
+    pub title: str = "My services",
+    /// The IPv4 address to listen on, in host byte order.
+    pub addr: u32 = http.LOOPBACK,
+    pub port: u16 = 8420,
+    /// Names the dashboard may be opened by, besides `localhost` and addresses.
+    pub hosts: Vec<str> = [],
+    pub data_dir: str = "data",
+    /// How many checks may run at once.
+    pub workers: u64 = 4,
+    /// The longest the disk may lag behind memory.
+    pub save_every_s: u64 = 300,
+    /// Whether the dashboard and API show the addresses being watched.
+    pub show_targets: bool = false,
+    pub username: str = "admin",
+    /// The dashboard's password; empty for an open dashboard.
+    pub password: str = "",
+    pub monitors: Vec<MonitorForm> = [],
+    pub channels: Vec<ChannelForm> = [],
+}
+
+/// Everything to do, from both places, checked.
+pub struct Plan {
+    pub title: str = "My services",
+    pub show_targets: bool = false,
+    pub save_every_s: u64 = 300,
+    pub monitors: Vec<Monitor> = [],
+    pub channels: Vec<Channel> = [],
+}
+
+/// Why the settings were refused, in a sentence for the person who wrote them.
+pub struct ConfigError {
+    pub message: str,
+}
+
+priv const MIN_TOKEN: u64 = 16
+priv const MAX_MONITORS: u64 = 500
+priv const MAX_CHANNELS: u64 = 20
+priv const MAX_TEXT: u64 = 2000
+
+priv const ROOT_KEYS: [str; 4] = ["server", "storage", "monitor", "notify"]
+priv const SERVER_KEYS: [str; 9] = ["title", "bind", "port", "hosts", "workers", "show_targets", "username", "password", "password_env"]
+priv const STORAGE_KEYS: [str; 2] = ["dir", "save_every"]
+priv const NOTIFY_KEYS: [str; 6] = ["id", "name", "type", "url", "token", "token_env"]
+priv const MONITOR_KEYS: [str; 17] = [
+    "id", "name", "group", "type", "url", "host", "port", "interval", "timeout", "retries",
+    "status", "keyword", "redirects", "token", "token_env", "grace", "depends_on",
+]
+
+priv fn wrong(move message: str) -> ConfigError { ConfigError { message } }
+
+/// Refuses a key that isn't in `known`: a misspelt setting would otherwise be ignored in silence.
+priv fn only_known(table: toml.Value, known: [str], place: str) fails { ConfigError } {
+    let .Table(entries) = table else { fail wrong("$place must be a table") }
+    for entry in entries {
+        let found = false
+        for key in known {
+            if entry.key == key { found = true }
+        }
+        if !found { fail wrong("$place has an unknown setting `${entry.key}`") }
+    }
+}
+
+priv fn text_of(table: toml.Value, key: str, fallback: str, place: str) -> str fails { ConfigError } {
+    match table.get(key) {
+        .None => fallback.clone(),
+        .Some(value) => match value {
+            .Str(text) => text.clone(),
+            _ => fail wrong("$place: `$key` must be text in quotes"),
+        },
+    }
+}
+
+priv fn needed_text(table: toml.Value, key: str, place: str) -> str fails { ConfigError } {
+    let text = text_of(table, key, "", place)?
+    if text.trim().is_empty() { fail wrong("$place needs `$key`") }
+    text
+}
+
+priv fn flag_of(table: toml.Value, key: str, fallback: bool, place: str) -> bool fails { ConfigError } {
+    match table.get(key) {
+        .None => fallback,
+        .Some(value) => match value {
+            .Bool(on) => on,
+            _ => fail wrong("$place: `$key` must be true or false"),
+        },
+    }
+}
+
+/// A whole number from `low` to `high`.
+priv fn number_of(table: toml.Value, key: str, fallback: u64, low: u64, high: u64, place: str) -> u64 fails { ConfigError } {
+    let given: i64 = match table.get(key) {
+        .None => return fallback,
+        .Some(value) => match value {
+            .Int(n) => n,
+            _ => fail wrong("$place: `$key` must be a whole number"),
+        },
+    }
+    if given < 0 || given.to_u64() < low || given.to_u64() > high {
+        fail wrong("$place: `$key` must be from $low to $high, not $given")
+    }
+    given.to_u64()
+}
+
+/// The secret in `key`, or in the environment variable that `key_env` names, which keeps it out of
+/// the settings file.
+priv fn secret_of(table: toml.Value, key: str, place: str) -> str needs { std.sys.Env } fails { ConfigError } {
+    let direct = text_of(table, key, "", place)?
+    let name = text_of(table, "${key}_env", "", place)?
+    if name.is_empty() { return direct }
+    if !direct.is_empty() { fail wrong("$place sets both `$key` and `${key}_env`") }
+    let value = std.sys.Env.var(name) ?? ""
+    if value.is_empty() { fail wrong("$place reads `$key` from $name, which isn't set") }
+    value
+}
+
+/// The table called `key`, or an empty one.
+priv fn section_of(doc: toml.Value, key: str) -> toml.Value fails { ConfigError } {
+    match doc.get(key) {
+        .None => toml.Value.Table([]),
+        .Some(value) => value.clone(),
+    }
+}
+
+/// The tables written as `[[key]]`.
+priv fn list_of(doc: toml.Value, key: str) -> Vec<toml.Value> fails { ConfigError } {
+    match doc.get(key) {
+        .None => [],
+        .Some(value) => match value {
+            .Array(items) => items.clone(),
+            _ => fail wrong("write each $key as `[[$key]]`, with two brackets"),
+        },
+    }
+}
+
+/// `name` as an `id`: lower-case letters and digits, with a dash for every run of anything else.
+pub fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = name
+    let gap = false
+    for b in bytes {
+        let c: u8 = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if gap && !out.is_empty() { out.push_byte('-') }
+            out.push_byte(c)
+            gap = false
+        } else {
+            gap = true
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The IPv4 address `text` spells, in host byte order.
+priv fn bind_addr(text: str) -> u32 fails { ConfigError } {
+    match http.parse_ip(text) {
+        .Some(http.Ip.V4 { addr }) => addr,
+        _ => fail wrong("[server]: `bind` must be an IPv4 address such as 127.0.0.1 or 0.0.0.0, not $text"),
+    }
+}
+
+priv fn hosts_of(server: toml.Value) -> Vec<str> fails { ConfigError } {
+    let hosts: Vec<str> = []
+    let .Some(value) = server.get("hosts") else { return hosts }
+    let .Array(items) = value else { fail wrong("[server]: write `hosts` as a list, such as [\"status.lan\"]") }
+    for item in items {
+        match item {
+            .Str(host) => hosts.push(host.clone()),
+            _ => fail wrong("[server]: every one of the `hosts` must be text in quotes"),
+        }
+    }
+    hosts
+}
+
+priv fn check_url(url: str, place: str) fails { ConfigError } {
+    let _ = http.parse_url(url) catch {
+        http.BadUrl { .. } => fail wrong("$place: `url` must start with http:// or https://"),
+    }
+}
+
+/// The lowest and highest status that count as up, from text such as `"200"` or `"200-399"`.
+priv fn status_range(text: str, place: str) -> (u64, u64) fails { ConfigError } {
+    let parts = text.split("-")
+    let low = std.num.parse_u64(parts[0].trim()) ?? 0
+    let high = if parts.len() == 2 { std.num.parse_u64(parts[1].trim()) ?? 0 } else { low }
+    if parts.len() > 2 || low < 100 || high > 999 || low > high {
+        fail wrong("$place: `status` must be a code or a range, such as \"200\" or \"200-399\"")
+    }
+    (low, high)
+}
+
+/// Reads the form at `position` in the file. [[monitor_from]] checks what it says.
+priv fn monitor_form(table: toml.Value, position: u64) -> MonitorForm needs { std.sys.Env } fails { ConfigError } {
+    let name = needed_text(table, "name", "monitor $position")?
+    let place = "monitor \"$name\""
+    only_known(table, MONITOR_KEYS, place)?
+    MonitorForm {
+        id: text_of(table, "id", "", place)?,
+        group: text_of(table, "group", "", place)?,
+        kind: text_of(table, "type", "http", place)?,
+        url: text_of(table, "url", "", place)?,
+        host: text_of(table, "host", "", place)?,
+        port: number_of(table, "port", 0, 0, 65_535, place)?,
+        interval: number_of(table, "interval", 60, 0, 604_800, place)?,
+        timeout: number_of(table, "timeout", 10, 0, 604_800, place)?,
+        retries: number_of(table, "retries", 2, 0, 604_800, place)?,
+        status: text_of(table, "status", "200-399", place)?,
+        keyword: text_of(table, "keyword", "", place)?,
+        redirects: number_of(table, "redirects", 5, 0, 604_800, place)?,
+        token: secret_of(table, "token", place)?,
+        grace: number_of(table, "grace", 30, 0, 604_800, place)?,
+        depends_on: text_of(table, "depends_on", "", place)?,
+        name: move name,
+    }
+}
+
+priv fn channel_form(table: toml.Value, position: u64) -> ChannelForm needs { std.sys.Env } fails { ConfigError } {
+    let place = "notify $position"
+    only_known(table, NOTIFY_KEYS, place)?
+    let kind = needed_text(table, "type", place)?
+    ChannelForm {
+        id: text_of(table, "id", "", place)?,
+        name: text_of(table, "name", "$kind $position", place)?,
+        url: needed_text(table, "url", place)?,
+        token: secret_of(table, "token", place)?,
+        kind: move kind,
+    }
+}
+
+priv fn within(value: u64, low: u64, high: u64, what: str, place: str) -> u64 fails { ConfigError } {
+    if value < low || value > high { fail wrong("$place: $what must be from $low to $high, not $value") }
+    value
+}
+
+/// Checks what `f` says and answers the monitor it describes.
+pub fn monitor_from(f: MonitorForm, locked: bool) -> Monitor fails { ConfigError } {
+    let name = f.name.trim()
+    if name.is_empty() { fail wrong("a monitor needs a name") }
+    let place = "monitor \"$name\""
+    for text in [f.id, name, f.group, f.url, f.host, f.status, f.keyword, f.token, f.depends_on] {
+        if text.len() > MAX_TEXT { fail wrong("$place has a setting that is far too long") }
+    }
+    let m = Monitor { id: slug(if f.id.is_empty() { name } else { f.id }), name: name.clone(), group: f.group.trim(), locked }
+    if m.id.is_empty() { fail wrong("$place needs an `id` with a letter from a to z or a digit in it") }
+    m.interval_s = within(f.interval, 5, 604_800, "the seconds between checks (`interval`)", place)?
+    m.timeout_ms = within(f.timeout, 1, 120, "the seconds to wait (`timeout`)", place)? * 1000
+    m.retries = within(f.retries, 0, 20, "the failures to forgive (`retries`)", place)?
+    m.depends_on = f.depends_on.clone()
+
+    match f.kind {
+        "http" => {
+            if f.url.is_empty() { fail wrong("$place needs a `url`") }
+            check_url(f.url, place)?
+            m.target = f.url.clone()
+            let (low, high) = status_range(f.status, place)?
+            m.status_min = low
+            m.status_max = high
+            m.keyword = f.keyword.clone()
+            m.redirects = within(f.redirects, 0, 10, "`redirects`", place)?
+        },
+        "tcp" => {
+            m.kind = Kind.Tcp
+            m.target = f.host.trim()
+            if m.target.is_empty() { fail wrong("$place needs a `host`") }
+            m.port = within(f.port, 1, 65_535, "`port`", place)?.to_u16()
+        },
+        "push" => {
+            m.kind = Kind.Push
+            if f.token.len() < MIN_TOKEN {
+                fail wrong("$place needs a `token` of at least $MIN_TOKEN characters; `openssl rand -hex 16` makes one")
+            }
+            m.token = f.token.clone()
+            m.grace_s = within(f.grace, 0, 604_800, "the seconds it may be late (`grace`)", place)?
+        },
+        other => fail wrong("$place: `type` must be http, tcp or push, not $other"),
+    }
+    m
+}
+
+/// Checks what `f` says and answers the channel it describes.
+pub fn channel_from(f: ChannelForm) -> Channel fails { ConfigError } {
+    let name = if f.name.trim().is_empty() { f.kind.clone() } else { f.name.trim() }
+    let place = "notification channel \"$name\""
+    let kind = match f.kind {
+        "ntfy" => ChannelKind.Ntfy,
+        "webhook" => ChannelKind.Webhook,
+        other => fail wrong("$place: `type` must be ntfy or webhook, not $other"),
+    }
+    if name.len() > MAX_TEXT || f.url.len() > MAX_TEXT || f.token.len() > MAX_TEXT {
+        fail wrong("$place has a setting that is far too long")
+    }
+    check_url(f.url, place)?
+    let id = slug(if f.id.is_empty() { name } else { f.id })
+    if id.is_empty() { fail wrong("$place needs a name with a letter from a to z or a digit in it") }
+    for b in std.bytes.of_str(f.token) {
+        if b < '!' || b > '~' { fail wrong("$place has a token with a space or an unusual character in it") }
+    }
+    Channel { id, name: move name, kind, url: f.url.clone(), bearer: f.token.clone() }
+}
+
+/// Everything to do, from the file and the dashboard together.
+pub fn plan_of(config: Config, settings: Settings) -> Plan fails { ConfigError } {
+    let plan = Plan {
+        title: if settings.title.trim().is_empty() { config.title.clone() } else { settings.title.trim() },
+        show_targets: settings.show_targets,
+        save_every_s: config.save_every_s,
+    }
+    if plan.title.len() > 100 { fail wrong("the title must be shorter") }
+    for f in config.monitors { plan.monitors.push(monitor_from(f, true)?) }
+    for f in settings.monitors { plan.monitors.push(monitor_from(f, false)?) }
+    if plan.monitors.len() > MAX_MONITORS { fail wrong("at most $MAX_MONITORS monitors are supported") }
+    check_links(plan.monitors.view_of())?
+
+    for f in config.channels { plan.channels.push(channel_from(f)?) }
+    for f in settings.channels { plan.channels.push(channel_from(f)?) }
+    if plan.channels.len() > MAX_CHANNELS { fail wrong("at most $MAX_CHANNELS notification channels are supported") }
+    for i in 0..plan.channels.len() {
+        for j in 0..i {
+            if plan.channels[i].id == plan.channels[j].id {
+                fail wrong("two notification channels are called \"${plan.channels[i].name}\"")
+            }
+        }
+    }
+    plan
+}
+
+/// `next` ready to be saved: every form has an `id`, so that a later change of name keeps its
+/// history, and every token it says to keep is filled in from `now`.
+pub fn completed(next: Settings, now: Settings) -> Settings {
+    let out = next.clone()
+    for i in 0..out.monitors.len() {
+        if out.monitors[i].id.is_empty() { out.monitors[i].id = slug(out.monitors[i].name) }
+    }
+    for i in 0..out.channels.len() {
+        if out.channels[i].id.is_empty() { out.channels[i].id = slug(out.channels[i].name) }
+        if out.channels[i].token.is_empty() && out.channels[i].has_token {
+            for old in now.channels {
+                if old.id == out.channels[i].id { out.channels[i].token = old.token.clone() }
+            }
+        }
+        out.channels[i].has_token = !out.channels[i].token.is_empty()
+    }
+    out
+}
+
+/// `s` as the dashboard may see it: without the channels' tokens.
+pub fn without_tokens(s: Settings) -> Settings {
+    let out = s.clone()
+    for i in 0..out.channels.len() {
+        out.channels[i].has_token = !out.channels[i].token.is_empty()
+        out.channels[i].token = ""
+    }
+    out
+}
+
+/// Where the monitor called `id` is in `monitors`.
+priv fn position_of(monitors: [Monitor], id: str) -> Option<u64> {
+    for i in 0..monitors.len() {
+        if monitors[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Refuses two monitors with one `id` or token, and a `depends_on` that names nothing or leads back
+/// to itself: monitors that silence each other would never alert.
+priv fn check_links(monitors: [Monitor]) fails { ConfigError } {
+    for i in 0..monitors.len() {
+        for j in 0..i {
+            if monitors[i].id == monitors[j].id {
+                fail wrong("two monitors share the id `${monitors[i].id}`; give one of them its own `id`")
+            }
+            if !monitors[i].token.is_empty() && monitors[i].token == monitors[j].token {
+                fail wrong("monitors \"${monitors[j].name}\" and \"${monitors[i].name}\" share a token")
+            }
+        }
+    }
+    for m in monitors {
+        let next = m.depends_on.clone()
+        let steps: u64 = 0
+        while !next.is_empty() {
+            let .Some(at) = position_of(monitors, next) else {
+                fail wrong("monitor \"${m.name}\" depends on `$next`, which isn't the id of a monitor")
+            }
+            steps += 1
+            if steps > monitors.len() { fail wrong("monitor \"${m.name}\" depends on itself through `depends_on`") }
+            next = monitors[at].depends_on.clone()
+        }
+    }
+}
+
+/// Reads the settings in `text`.
+pub fn parse_config(text: str) -> Config needs { std.sys.Env } fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail wrong("line $line, column $col: $msg"),
+    }
+    only_known(doc, ROOT_KEYS, "the settings file")?
+
+    let server = section_of(doc, "server")?
+    only_known(server, SERVER_KEYS, "[server]")?
+    let storage = section_of(doc, "storage")?
+    only_known(storage, STORAGE_KEYS, "[storage]")?
+
+    let config = Config {
+        title: text_of(server, "title", "My services", "[server]")?,
+        addr: bind_addr(text_of(server, "bind", "127.0.0.1", "[server]")?)?,
+        hosts: hosts_of(server)?,
+        port: number_of(server, "port", 8420, 1, 65_535, "[server]")?.to_u16(),
+        workers: number_of(server, "workers", 4, 1, 32, "[server]")?,
+        show_targets: flag_of(server, "show_targets", false, "[server]")?,
+        username: text_of(server, "username", "admin", "[server]")?,
+        password: secret_of(server, "password", "[server]")?,
+        data_dir: text_of(storage, "dir", "data", "[storage]")?,
+        save_every_s: number_of(storage, "save_every", 300, 5, 3600, "[storage]")?,
+    }
+
+    let monitors = list_of(doc, "monitor")?
+    for i in 0..monitors.len() { config.monitors.push(monitor_form(monitors[i], i + 1)?) }
+    let channels = list_of(doc, "notify")?
+    for i in 0..channels.len() { config.channels.push(channel_form(channels[i], i + 1)?) }
+    let _ = plan_of(config, Settings {})?
+    config
+}

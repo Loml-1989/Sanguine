@@ -1,0 +1,573 @@
+/// What the monitor knows: each service's health, history and next check. Everything here is plain
+/// data and arithmetic with the time passed in, so tests need no clock, disk or network.
+namespace sanguine
+
+/// Whether a service answers.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Health {
+    /// Not checked yet.
+    Waiting,
+    Up,
+    Down,
+}
+
+/// What one check found.
+pub struct Outcome {
+    pub ok: bool,
+    /// How long the answer took.
+    pub ms: u64 = 0,
+    /// What went wrong; empty when `ok`.
+    pub reason: str = "",
+}
+
+/// One recent check, for the response-time line.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Sample {
+    pub at: u64,
+    pub ms: u64,
+    pub ok: bool,
+}
+
+/// The checks of one UTC day. `day` counts days since 1970, and `ms` adds up the times of the `up`
+/// ones.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Day {
+    pub day: u64,
+    pub up: u64,
+    pub down: u64,
+    pub ms: u64,
+}
+
+/// One outage in Unix seconds. `end` is 0 while it lasts.
+@derive(std.Json, Eq, Show)
+pub struct Outage {
+    pub start: u64,
+    pub end: u64,
+    pub reason: str,
+}
+
+/// The part of a monitor's state that outlives a restart. Its size is bounded.
+@derive(std.Json, Eq, Show)
+pub struct History {
+    pub id: str,
+    pub health: Health,
+    /// When `health` last changed.
+    pub since: u64,
+    pub samples: Vec<Sample>,
+    pub days: Vec<Day>,
+    pub outages: Vec<Outage>,
+    pub paused: bool = false,
+    /// No alerts until then.
+    pub muted_until: u64 = 0,
+}
+
+/// The state file.
+@derive(std.Json, Eq, Show)
+pub struct Saved {
+    pub version: u64,
+    pub saved_at: u64,
+    pub monitors: Vec<History>,
+}
+
+pub const SAVED_VERSION: u64 = 1
+
+priv const KEEP_SAMPLES: u64 = 60
+priv const KEEP_DAYS: u64 = 90
+priv const KEEP_OUTAGES: u64 = 20
+priv const DAY_S: u64 = 86_400
+/// How soon to look again while a failure is still being confirmed.
+priv const CONFIRM_S: u64 = 10
+/// How often to look whether a push is late.
+priv const PUSH_LOOK_S: u64 = 15
+
+/// A change worth telling someone about.
+@derive(Eq, Show)
+pub struct Notice {
+    pub id: str,
+    pub name: str,
+    pub up: bool,
+    /// Why it is down, or was.
+    pub reason: str,
+    /// How long it was down; 0 for an outage that just began.
+    pub down_s: u64,
+    pub at: u64,
+}
+
+/// A monitor and what is known about it.
+pub struct Track {
+    priv monitor: Monitor,
+    priv history: History,
+    /// Failures in a row.
+    priv fails: u64 = 0,
+    /// When the current row of failures began.
+    priv failing_since: u64 = 0,
+    /// When the last check finished.
+    priv checked_s: u64 = 0,
+    /// When to check next, on the monotonic clock.
+    priv due_ms: u64 = 0,
+    /// Whether a worker is checking it now.
+    priv busy: bool = false,
+    /// When the last push arrived; until one does, when the program started.
+    priv beat_s: u64,
+    priv beaten: bool = false,
+    priv last_ms: u64 = 0,
+    priv reason: str = "",
+    /// Whether the people alerted know about the current outage.
+    priv told: bool = false,
+    /// Changes with the monitor's settings, so that a check begun under the old ones is dropped.
+    priv epoch: u64 = 0,
+}
+
+/// A check for a worker to run.
+pub struct Job {
+    pub id: str,
+    pub epoch: u64,
+    pub monitor: Monitor,
+}
+
+/// How a test alert went. `at` is 0 until it has been sent, and `fault` is empty if it arrived.
+@derive(std.Json, Eq, Show)
+pub struct TestResult {
+    pub channel: str,
+    pub asked: u64,
+    pub at: u64 = 0,
+    pub fault: str = "",
+}
+
+/// What the dashboard may do to a monitor.
+@derive(Copy, Eq)
+pub enum Action {
+    CheckNow,
+    Pause,
+    Resume,
+    /// Keeps alerts back until the given Unix second.
+    MuteUntil(u64),
+}
+
+/// Every monitor's state. [[Registry.Live]] keeps the only one, behind a lock.
+pub struct World {
+    priv plan: Plan,
+    priv tracks: Vec<Track>,
+    priv saved_ms: u64 = 0,
+    priv epochs: u64 = 0,
+    priv tests: Vec<TestResult> = [],
+}
+
+/// What the dashboard shows of one monitor. It leaves out tokens, and addresses unless the settings
+/// allow them.
+@derive(std.Json)
+pub struct MonitorView {
+    pub id: str,
+    pub name: str,
+    pub group: str,
+    pub kind: str,
+    pub target: str,
+    /// Whether it comes from `sanguine.toml`.
+    pub locked: bool,
+    pub paused: bool,
+    pub muted_until: u64,
+    pub depends_on: str,
+    pub health: Health,
+    pub since: u64,
+    pub interval_s: u64,
+    pub last_ms: u64,
+    pub reason: str,
+    /// Uptime over the days kept, in hundredths of a percent; none before the first check.
+    pub uptime: Option<u64>,
+    pub samples: Vec<Sample>,
+    pub days: Vec<Day>,
+    pub outages: Vec<Outage>,
+}
+
+/// What `GET /api/status` answers.
+@derive(std.Json)
+pub struct Snapshot {
+    pub title: str,
+    pub version: str,
+    pub now: u64,
+    pub up: u64,
+    pub down: u64,
+    pub waiting: u64,
+    pub paused: u64,
+    pub monitors: Vec<MonitorView>,
+    pub tests: Vec<TestResult>,
+}
+
+/// Drops from the front of `items` until at most `keep` are left.
+priv fn keep_last<T>(mut items: Vec<T>, keep: u64) {
+    while items.len() > keep {
+        let _ = try items.remove(0)
+    }
+}
+
+/// Uptime over `days` in hundredths of a percent, rounded down so that 100% means no failure.
+pub fn uptime_of(days: [Day]) -> Option<u64> {
+    let up: u64 = 0
+    let all: u64 = 0
+    for d in days {
+        up += d.up
+        all += d.up + d.down
+    }
+    if all == 0 { .None } else { .Some(up * 10_000 / all) }
+}
+
+priv fn History.count(mut h: History, outcome: Outcome, now_s: u64) {
+    h.samples.push(Sample { at: now_s, ms: outcome.ms, ok: outcome.ok })
+    keep_last(mut h.samples, KEEP_SAMPLES)
+
+    let today = now_s / DAY_S
+    let last = h.days.len()
+    if last == 0 || h.days[last - 1].day != today {
+        h.days.push(Day { day: today, up: 0, down: 0, ms: 0 })
+        keep_last(mut h.days, KEEP_DAYS)
+    }
+    let at = h.days.len() - 1
+    if outcome.ok {
+        h.days[at].up += 1
+        h.days[at].ms += outcome.ms
+    } else {
+        h.days[at].down += 1
+    }
+}
+
+/// Records `outcome`. Answers whether the service went up or down with it.
+///
+/// A failure counts only once `retries` more have followed it; until then it is looked at again
+/// sooner and leaves no trace, so a lost packet isn't an outage.
+priv fn Track.record(mut t: Track, outcome: Outcome, now_ms: u64, now_s: u64) -> bool {
+    t.busy = false
+    t.checked_s = now_s
+    t.last_ms = outcome.ms
+    let was = t.history.health
+    if outcome.ok {
+        t.fails = 0
+    } else {
+        if t.fails == 0 { t.failing_since = now_s }
+        t.fails += 1
+        // A late push has already had its grace.
+        let forgiven = if t.monitor.kind is .Push { 0 } else { t.monitor.retries }
+        if was != Health.Down && t.fails <= forgiven {
+            t.due_ms = now_ms + std.num.min(t.monitor.interval_s, CONFIRM_S) * 1000
+            return false
+        }
+    }
+
+    let wait_s = if t.monitor.kind is .Push { PUSH_LOOK_S } else { t.monitor.interval_s }
+    t.due_ms = now_ms + wait_s * 1000
+    t.history.count(outcome, now_s)
+
+    if outcome.ok {
+        if was == Health.Up { return false }
+        t.history.health = Health.Up
+        t.history.since = now_s
+        let open = t.history.outages.len()
+        if was == Health.Down && open > 0 { t.history.outages[open - 1].end = now_s }
+        return was == Health.Down
+    }
+    t.reason = outcome.reason.clone()
+    if was == Health.Down { return false }
+    t.history.health = Health.Down
+    t.history.since = t.failing_since
+    t.history.outages.push(Outage { start: t.failing_since, end: 0, reason: outcome.reason.clone() })
+    keep_last(mut t.history.outages, KEEP_OUTAGES)
+    true
+}
+
+/// Whether a push monitor is late, or `None` before its first push is due.
+priv fn Track.judge_push(t: Track, now_s: u64) -> Option<Outcome> {
+    let quiet_s = now_s.saturating_sub(t.beat_s)
+    if quiet_s > t.monitor.interval_s + t.monitor.grace_s {
+        return .Some(Outcome { ok: false, reason: "no report for ${span_text(quiet_s)}" })
+    }
+    if t.beaten { .Some(Outcome { ok: true }) } else { .None }
+}
+
+/// `seconds` as people say it, such as `3 min` or `2 h 5 min`.
+pub fn span_text(seconds: u64) -> str {
+    if seconds < 60 { return "$seconds s" }
+    let minutes = seconds / 60
+    if minutes < 60 { return "$minutes min" }
+    let hours = minutes / 60
+    if hours < 48 { return "$hours h ${minutes % 60} min" }
+    "${hours / 24} days"
+}
+
+priv fn Track.fresh(m: Monitor, saved: [History], epoch: u64, now_s: u64) -> Track {
+    let history = History { id: m.id.clone(), health: Health.Waiting, since: now_s, samples: [], days: [], outages: [] }
+    for old in saved {
+        if old.id == m.id { history = old.clone() }
+    }
+    // An outage that was already open has been reported.
+    let told = history.health == Health.Down
+    let open = history.outages.len()
+    let reason = if told && open > 0 { history.outages[open - 1].reason.clone() } else { "" }
+    Track { monitor: m.clone(), history: move history, beat_s: now_s, told, reason: move reason, epoch }
+}
+
+/// The state at startup: `saved` history for the monitors that still exist, and none for new ones.
+pub fn World.new(move plan: Plan, saved: [History], now_s: u64) -> World {
+    let tracks = [Track.fresh(m, saved, 0, now_s) for m in plan.monitors]
+    World { plan: move plan, tracks: move tracks }
+}
+
+/// Changes to `plan` without a restart. A monitor keeps its history for as long as its `id` stays,
+/// and one whose settings changed is checked at once.
+pub fn World.apply(mut w: World, move plan: Plan, now_s: u64) {
+    w.epochs += 1
+    let tracks: Vec<Track> = []
+    for m in plan.monitors {
+        let track = Track.fresh(m, [], w.epochs, now_s)
+        for old in w.tracks {
+            if old.monitor.id != m.id { continue }
+            let same = old.monitor == m
+            track = old.clone()
+            if !same {
+                track.monitor = m.clone()
+                track.epoch = w.epochs
+                track.busy = false
+                track.fails = 0
+                track.due_ms = 0
+            }
+        }
+        tracks.push(move track)
+    }
+    w.tracks = move tracks
+    w.plan = move plan
+}
+
+priv fn World.index_of(w: World, id: str) -> Option<u64> {
+    for i in 0..w.tracks.len() {
+        if w.tracks[i].monitor.id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Does `action` to the monitor called `id`. Answers whether there is one.
+pub fn World.act(mut w: World, id: str, action: Action, now_s: u64) -> bool {
+    let .Some(index) = w.index_of(id) else { return false }
+    match action {
+        .CheckNow => w.tracks[index].due_ms = 0,
+        .Pause => w.tracks[index].history.paused = true,
+        .Resume => {
+            w.tracks[index].history.paused = false
+            w.tracks[index].fails = 0
+            w.tracks[index].due_ms = 0
+            // The time it was paused isn't silence from the service.
+            w.tracks[index].beat_s = now_s
+        },
+        .MuteUntil(at) => w.tracks[index].history.muted_until = at,
+    }
+    true
+}
+
+/// Records the result of `job`, unless the monitor was removed, changed or paused meanwhile.
+pub fn World.finish(mut w: World, job: Job, outcome: Outcome, now_ms: u64, now_s: u64) -> Option<Notice> {
+    let .Some(index) = w.index_of(job.id) else { return .None }
+    if w.tracks[index].epoch != job.epoch { return .None }
+    if w.tracks[index].history.paused {
+        w.tracks[index].busy = false
+        return .None
+    }
+    w.settle(index, outcome, now_ms, now_s)
+}
+
+pub fn World.channels(w: World) -> Vec<Channel> { w.plan.channels.clone() }
+
+/// Asks the workers to send a test alert to the channel called `id`. Answers whether there is one.
+pub fn World.ask_test(mut w: World, id: str, now_s: u64) -> bool {
+    let known = false
+    for c in w.plan.channels {
+        if c.id == id { known = true }
+    }
+    if !known { return false }
+    w.tests.retain({ t => t.channel != id })
+    w.tests.push(TestResult { channel: id.clone(), asked: now_s })
+    keep_last(mut w.tests, 20)
+    true
+}
+
+/// The next channel to test, once. The result comes back through [[World.tested]].
+pub fn World.next_test(mut w: World) -> Option<Channel> {
+    for i in 0..w.tests.len() {
+        if w.tests[i].at != 0 || !w.tests[i].fault.is_empty() { continue }
+        w.tests[i].fault = "still being sent"
+        for c in w.plan.channels {
+            if c.id == w.tests[i].channel { return .Some(c.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn World.tested(mut w: World, id: str, fault: str, now_s: u64) {
+    for i in 0..w.tests.len() {
+        if w.tests[i].channel == id {
+            w.tests[i].at = now_s
+            w.tests[i].fault = fault.clone()
+        }
+    }
+}
+
+/// Hands out the check that has been due longest, if any is due. Push monitors need no worker, so
+/// they are judged here first, and what changed is added to `notices`.
+pub fn World.claim(mut w: World, now_ms: u64, now_s: u64, mut notices: Vec<Notice>) -> Option<Job> {
+    let pick: Option<u64> = .None
+    let earliest = std.u64.MAX
+    for i in 0..w.tracks.len() {
+        if w.tracks[i].busy || w.tracks[i].history.paused || w.tracks[i].due_ms > now_ms { continue }
+        if w.tracks[i].monitor.kind is .Push {
+            match w.tracks[i].judge_push(now_s) {
+                .Some(outcome) => {
+                    if w.settle(i, outcome, now_ms, now_s) is .Some(notice) { notices.push(notice.clone()) }
+                },
+                .None => w.tracks[i].due_ms = now_ms + PUSH_LOOK_S * 1000,
+            }
+            continue
+        }
+        if w.tracks[i].due_ms < earliest {
+            earliest = w.tracks[i].due_ms
+            pick = .Some(i)
+        }
+    }
+    let .Some(index) = pick else { return .None }
+    w.tracks[index].busy = true
+    .Some(Job { id: w.tracks[index].monitor.id.clone(), epoch: w.tracks[index].epoch, monitor: w.tracks[index].monitor.clone() })
+}
+
+/// Whether something monitor `index` depends on is down, or may be.
+///
+/// When a router fails, the services behind it can be the first to notice. So a parent that is
+/// itself failing, or hasn't been checked since the trouble began, is given a check first, and this
+/// monitor is asked again soon after.
+priv fn World.waits_for_parent(mut w: World, index: u64, now_ms: u64) -> bool {
+    let since = w.tracks[index].failing_since
+    let next = w.tracks[index].monitor.depends_on.clone()
+    let unsure = false
+    // `depends_on` can't loop: `check_links` refuses settings where it does.
+    while !next.is_empty() {
+        let after = ""
+        for i in 0..w.tracks.len() {
+            if w.tracks[i].monitor.id != next { continue }
+            after = w.tracks[i].monitor.depends_on.clone()
+            // A paused parent has nothing to say.
+            if w.tracks[i].history.paused { continue }
+            if w.tracks[i].history.health == Health.Down { return true }
+            if w.tracks[i].fails > 0 {
+                unsure = true
+            } else if w.tracks[i].checked_s < since && w.tracks[i].monitor.kind != Kind.Push {
+                w.tracks[i].due_ms = 0
+                unsure = true
+            }
+        }
+        next = move after
+    }
+    if unsure { w.tracks[index].due_ms = now_ms + CONFIRM_S * 1000 }
+    unsure
+}
+
+/// Records what a check of monitor `index` found, and answers the alert it calls for.
+///
+/// While something it depends on is down, or may be, there is none. If the outage outlasts that, the alert
+/// follows with the next check. Muting works the same way.
+pub fn World.settle(mut w: World, index: u64, outcome: Outcome, now_ms: u64, now_s: u64) -> Option<Notice> {
+    let changed = w.tracks[index].record(outcome, now_ms, now_s)
+    let health = w.tracks[index].history.health
+    let told = w.tracks[index].told
+    let muted = w.tracks[index].history.muted_until > now_s
+    if health == Health.Down && !told {
+        if muted { return .None }
+        if w.waits_for_parent(index, now_ms) { return .None }
+        w.tracks[index].told = true
+        return .Some(w.notice(index, false, 0, now_s))
+    }
+    if changed && health == Health.Up {
+        w.tracks[index].told = false
+        let lasted = now_s.saturating_sub(w.tracks[index].failing_since_or(now_s))
+        // Nobody heard that it was down, so nobody needs to hear that it's back.
+        if told && !muted { return .Some(w.notice(index, true, lasted, now_s)) }
+    }
+    .None
+}
+
+/// When the last outage began, or `fallback` if there was none.
+priv fn Track.failing_since_or(t: Track, fallback: u64) -> u64 {
+    let n = t.history.outages.len()
+    if n == 0 { fallback } else { t.history.outages[n - 1].start }
+}
+
+priv fn World.notice(w: World, index: u64, up: bool, down_s: u64, now_s: u64) -> Notice {
+    let t = w.tracks[index]
+    Notice { id: t.monitor.id.clone(), name: t.monitor.name.clone(), up, reason: t.reason.clone(), down_s, at: now_s }
+}
+
+/// Takes a push from the service that holds `token`. Answers whether there is one.
+pub fn World.beat(mut w: World, token: str, now_s: u64) -> bool {
+    let found: Option<u64> = .None
+    // Every token is compared in full, so the time taken says nothing about any of them.
+    for i in 0..w.tracks.len() {
+        let m = w.tracks[i].monitor
+        if m.kind is .Push && std.crypto.ct_eq(token, m.token) { found = .Some(i) }
+    }
+    let .Some(index) = found else { return false }
+    w.tracks[index].beat_s = now_s
+    w.tracks[index].beaten = true
+    w.tracks[index].due_ms = 0
+    true
+}
+
+priv fn Track.view_for(t: Track, show_target: bool) -> MonitorView {
+    let m = t.monitor
+    let h = t.history
+    let target = if !show_target {
+        ""
+    } else if m.kind is .Tcp {
+        "${m.target}:${m.port}"
+    } else {
+        m.target.clone()
+    }
+    MonitorView {
+        id: m.id.clone(),
+        name: m.name.clone(),
+        group: m.group.clone(),
+        kind: m.kind.label(),
+        target,
+        locked: m.locked,
+        paused: h.paused,
+        muted_until: h.muted_until,
+        depends_on: m.depends_on.clone(),
+        health: h.health,
+        since: h.since,
+        interval_s: m.interval_s,
+        last_ms: t.last_ms,
+        reason: if h.health == Health.Down { t.reason.clone() } else { "" },
+        uptime: uptime_of(h.days.view_of()),
+        samples: h.samples.clone(),
+        days: h.days.clone(),
+        outages: h.outages.clone(),
+    }
+}
+
+/// Everything the dashboard shows.
+pub fn World.snapshot(w: World, now_s: u64) -> Snapshot {
+    let shot = Snapshot { title: w.plan.title.clone(), version: VERSION.clone(), now: now_s, up: 0, down: 0, waiting: 0, paused: 0, monitors: [], tests: w.tests.clone() }
+    for t in w.tracks {
+        if t.history.paused {
+            shot.paused += 1
+        } else {
+            match t.history.health {
+                .Up => shot.up += 1,
+                .Down => shot.down += 1,
+                .Waiting => shot.waiting += 1,
+            }
+        }
+        shot.monitors.push(t.view_for(w.plan.show_targets))
+    }
+    shot
+}
+
+/// The state file's text when it's time to save, or at once when `force` is set.
+pub fn World.save_text(mut w: World, now_ms: u64, now_s: u64, force: bool) -> Option<str> {
+    if !force && now_ms.saturating_sub(w.saved_ms) < w.plan.save_every_s * 1000 { return .None }
+    w.saved_ms = now_ms
+    let monitors = [t.history.clone() for t in w.tracks]
+    .Some(std.json.encode(Saved { version: SAVED_VERSION, saved_at: now_s, monitors: move monitors }))
+}

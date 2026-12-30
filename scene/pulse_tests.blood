@@ -1,0 +1,78 @@
+namespace pulse
+
+fn drop_of(count: u32) -> Vec<f32> {
+    let w: Vec<f32> = Vec.filled(TOTAL, 0.0)
+    start(mut w.items.slice_mut(0, TOTAL))
+    cells(mut w.items.slice_mut(0, TOTAL), count)
+    w
+}
+
+fn run(mut w: [f32], steps: u64) {
+    let g: Vec<u32> = Vec.filled(SCRATCH, 0)
+    for _ in 0..steps { step(mut w, mut g.items.slice_mut(0, SCRATCH)) }
+}
+
+/// How far out the particle furthest from the middle is, or a huge number if one is lost.
+fn widest(w: [f32]) -> f32 {
+    let far: f32 = 0.0
+    for i in 0..PARTICLES {
+        let p: u64 = HEADER + i * PER_PARTICLE
+        let d2: f32 = w[p] * w[p] + w[p + 1] * w[p + 1] + w[p + 2] * w[p + 2]
+        if !std.f32.is_finite(d2) { return 1000000.0 }
+        if d2 > far { far = d2 }
+    }
+    std.f32.sqrt(far)
+}
+
+fn most_clotted(w: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for i in 0..PARTICLES {
+        let c: f32 = w[HEADER + i * PER_PARTICLE + 3]
+        if c > most { most = c }
+    }
+    most
+}
+
+test "left alone, the drop stays in one piece" {
+    let w = drop_of(8)
+    let t = w.items.slice_mut(0, TOTAL)
+    run(mut t, 160)
+    let far = widest(t)
+    assert far > 0.7
+    assert far < 1.6
+}
+
+test "a splash throws blood out, and it comes back" {
+    let w = drop_of(8)
+    let t = w.items.slice_mut(0, TOTAL)
+    run(mut t, 60)
+    splash(mut t, 0.3, 0.2, 1.0)
+    run(mut t, 25)
+    assert widest(t) > 1.7
+    run(mut t, 500)
+    assert widest(t) < 2.0
+}
+
+test "blood clots around a service that is down and dissolves when it is back" {
+    let w = drop_of(3)
+    let t = w.items.slice_mut(0, TOTAL)
+    health(mut t, 0, DOWN)
+    run(mut t, 120)
+    assert most_clotted(t) > 0.6
+    health(mut t, 0, UP)
+    run(mut t, 600)
+    assert most_clotted(t) < 0.05
+}
+
+test "nonsense from the page does no harm" {
+    let w = drop_of(4000)
+    let t = w.items.slice_mut(0, TOTAL)
+    health(mut t, 4000, DOWN)
+    finger(mut t, 2.0, 9999.0, -9999.0, 9999.0, 9999.0)
+    bounds(mut t, 50.0, -50.0, 50.0, -50.0)
+    splash(mut t, 0.0, 0.0, 9999.0)
+    run(mut t, 60)
+    assert widest(t) < 6.0
+    let short: [f32; 8] = [0.0; 8]
+    start(mut short)
+}

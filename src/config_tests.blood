@@ -1,0 +1,120 @@
+namespace sanguine
+
+priv fn config_from(text: str) -> Config needs { std.sys.Env } fails { ConfigError } { parse_config(text)? }
+
+/// Why `text` is refused, or nothing if it isn't.
+priv fn refusal(text: str) -> str needs { std.sys.Env } {
+    let _ = parse_config(text) catch { ConfigError { message } => return message.clone() }
+    ""
+}
+
+priv const PUSH_TOKEN: str = "0123456789abcdef0123"
+
+test "a short file gets sensible defaults" {
+    provide { std.sys.Env.Test } {
+        let c = config_from("[[monitor]]\nname = \"Pi-hole Admin\"\nurl = \"http://pi.hole/admin\"\n")?
+        assert c.addr == http.LOOPBACK && c.port == 8420
+        assert c.password.is_empty() && !c.show_targets
+        let plan = plan_of(c, Settings {})?
+        assert plan.monitors.len() == 1 && plan.title == "My services"
+        let m = plan.monitors[0].clone()
+        assert m.id == "pi-hole-admin" && m.kind == Kind.Http && m.locked
+        assert m.interval_s == 60 && m.timeout_ms == 10_000
+        assert m.status_min == 200 && m.status_max == 399
+        // Everything can also be set up on the dashboard.
+        assert config_from("")?.monitors.is_empty()
+    }
+}
+
+test "every kind of monitor and channel is read" {
+    let text = """
+        [server]
+        bind = "0.0.0.0"
+        port = 9000
+        hosts = ["status.lan"]
+        [[monitor]]
+        name = "Router"
+        type = "tcp"
+        host = "192.168.1.1"
+        port = 53
+        [[monitor]]
+        name = "Wiki"
+        url = "https://wiki.lan"
+        status = "200"
+        depends_on = "router"
+        [[monitor]]
+        name = "Backup"
+        type = "push"
+        token = "0123456789abcdef0123"
+        interval = 86400
+        [[notify]]
+        type = "ntfy"
+        url = "https://ntfy.lan/alerts"
+        """
+    provide { std.sys.Env.Test } {
+        let c = config_from(text)?
+        assert c.addr == http.ANY_ADDR && c.port == 9000 && c.hosts == ["status.lan"]
+        let plan = plan_of(c, Settings {})?
+        assert plan.monitors[0].kind == Kind.Tcp && plan.monitors[0].port == 53
+        assert plan.monitors[1].status_min == 200 && plan.monitors[1].status_max == 200
+        assert plan.monitors[1].depends_on == "router"
+        assert plan.monitors[2].kind == Kind.Push && plan.monitors[2].token == PUSH_TOKEN
+        assert plan.channels.len() == 1 && plan.channels[0].kind == ChannelKind.Ntfy
+    }
+}
+
+test "the dashboard's settings join the file's" {
+    provide { std.sys.Env.Test } {
+        let c = config_from("[[monitor]]\nname = \"Router\"\ntype = \"tcp\"\nhost = \"r.lan\"\nport = 53\n")?
+        let mine = Settings { title: "Lab", monitors: [MonitorForm { name: "Site", url: "https://a.com", depends_on: "router" }] }
+        let plan = plan_of(c, mine)?
+        assert plan.title == "Lab" && plan.monitors.len() == 2
+        assert plan.monitors[0].locked && !plan.monitors[1].locked
+        assert (try plan_of(c, Settings { monitors: [MonitorForm { name: "router", url: "https://a.com" }] })) is .Err(_)
+        assert (try plan_of(c, Settings { monitors: [MonitorForm { name: "你好", url: "https://a.com" }] })) is .Err(_)
+        assert (try plan_of(c, Settings { channels: [ChannelForm { kind: "ntfy", url: "https://n.lan/a", token: "a\nb" }] })) is .Err(_)
+    }
+}
+
+test "channel tokens never leave and are kept" {
+    let now = Settings { channels: [ChannelForm { id: "phone", name: "Phone", kind: "ntfy", url: "https://n.lan/a", token: "tk_1" }] }
+    let seen = without_tokens(now)
+    assert seen.channels[0].token == "" && seen.channels[0].has_token
+    assert completed(seen, now).channels[0].token == "tk_1"
+    let dropped = seen.clone()
+    dropped.channels[0].has_token = false
+    assert completed(dropped, now).channels[0].token == ""
+    assert completed(Settings { monitors: [MonitorForm { name: "My Site" }] }, now).monitors[0].id == "my-site"
+}
+
+test "mistakes are named" {
+    provide { std.sys.Env.Test } {
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"http://a\"\nintervall = 5\n").contains("`intervall`")
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"a.lan\"\n").contains("http://")
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"http://a\"\ninterval = 1\n").contains("`interval`")
+        assert refusal("[[monitor]]\nname = \"A\"\ntype = \"push\"\ntoken = \"short\"\n").contains("at least 16")
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"http://a\"\nstatus = \"400-200\"\n").contains("`status`")
+        assert refusal("[server]\nbind = \"localhost\"\n").contains("`bind`")
+        assert refusal("[[monitor]\n").contains("line 1")
+    }
+}
+
+test "names that clash and circles are refused" {
+    provide { std.sys.Env.Test } {
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"http://a\"\n[[monitor]]\nname = \"a\"\nurl = \"http://b\"\n").contains("share the id")
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"http://a\"\ndepends_on = \"b\"\n").contains("isn't the id")
+        assert refusal("[[monitor]]\nname = \"A\"\nurl = \"http://a\"\ndepends_on = \"b\"\n[[monitor]]\nname = \"B\"\nurl = \"http://b\"\ndepends_on = \"a\"\n").contains("depends on itself")
+    }
+}
+
+test "a secret whose variable isn't set is refused" {
+    provide { std.sys.Env.Test } {
+        assert refusal("[server]\npassword_env = \"SANGUINE_PASSWORD\"\n").contains("isn't set")
+    }
+}
+
+test "slugs are plain" {
+    assert slug("Home Assistant") == "home-assistant"
+    assert slug("  --NAS #2-- ") == "nas-2"
+    assert slug("你好") == ""
+}

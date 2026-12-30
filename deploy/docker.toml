@@ -1,0 +1,7 @@
+# The least a container needs. Everything else can be set up on the dashboard.
+[server]
+bind = "0.0.0.0"
+password_env = "SANGUINE_PASSWORD"
+
+[storage]
+dir = "/data"

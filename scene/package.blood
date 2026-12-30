@@ -1,0 +1,9 @@
+/// `pulse`: the drop of blood on the dashboard, compiled to WebAssembly. It can reach nothing but
+/// the memory it is lent.
+Package {
+    name: "pulse"
+    toolchain: "0.0.26"
+    entry: "pulse.root"
+    caps: []
+    ffi: Ffi { symbols: ["pulse_*"] }
+}

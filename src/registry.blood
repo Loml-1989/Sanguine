@@ -1,0 +1,81 @@
+/// The one [[World]] of a running program, shared by the workers and the dashboard.
+namespace sanguine
+
+/// What a worker is given to do.
+pub struct Work {
+    pub job: Option<Job>,
+    /// Alerts that late pushes call for.
+    pub notices: Vec<Notice>,
+    pub test: Option<Channel>,
+}
+
+/// Every op holds the lock only while it reads or changes memory, never during a check, a write or
+/// a request.
+pub shareable service Registry {
+    fn claim(now_ms: u64, now_s: u64) -> Work
+    /// Records what a check found and answers the alert it calls for.
+    fn finish(job: Job, outcome: Outcome, now_ms: u64, now_s: u64) -> Option<Notice>
+    /// Where alerts go now.
+    fn channels() -> Vec<Channel>
+    fn tested(id: str, fault: str, now_s: u64)
+    /// Takes a push. Answers whether `token` belongs to a monitor.
+    fn beat(token: str, now_s: u64) -> bool
+    fn snapshot(now_s: u64) -> Snapshot
+    /// The state file's text when it's time to save it.
+    fn save_text(now_ms: u64, now_s: u64, force: bool) -> Option<str>
+    fn act(id: str, action: Action, now_s: u64) -> bool
+    fn ask_test(id: str, now_s: u64) -> bool
+    fn settings() -> Settings
+    /// Starts working to `plan`, which `settings` led to.
+    fn apply(plan: Plan, settings: Settings, now_s: u64)
+}
+
+pub layer Registry.Live(move world: World, move first: Settings): Registry {
+    let state: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(move world)
+    let form: std.sync.Shared<std.sync.Mutex<Settings>> = std.sync.Shared.new_mutex<Settings>(move first)
+
+    fn claim(now_ms: u64, now_s: u64) -> Work {
+        std.sync.Shared.with_mutex(state, { mut w =>
+            let notices: Vec<Notice> = []
+            let job = w.claim(now_ms, now_s, mut notices)
+            Work { job: move job, notices: move notices, test: w.next_test() }
+        })
+    }
+
+    fn finish(job: Job, outcome: Outcome, now_ms: u64, now_s: u64) -> Option<Notice> {
+        std.sync.Shared.with_mutex(state, { mut w => w.finish(job, outcome, now_ms, now_s) })
+    }
+
+    fn channels() -> Vec<Channel> { std.sync.Shared.with_mutex(state, { mut w => w.channels() }) }
+
+    fn tested(id: str, fault: str, now_s: u64) {
+        std.sync.Shared.with_mutex(state, { mut w => w.tested(id, fault, now_s) })
+    }
+
+    fn beat(token: str, now_s: u64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut w => w.beat(token, now_s) })
+    }
+
+    fn snapshot(now_s: u64) -> Snapshot {
+        std.sync.Shared.with_mutex(state, { mut w => w.snapshot(now_s) })
+    }
+
+    fn save_text(now_ms: u64, now_s: u64, force: bool) -> Option<str> {
+        std.sync.Shared.with_mutex(state, { mut w => w.save_text(now_ms, now_s, force) })
+    }
+
+    fn act(id: str, action: Action, now_s: u64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut w => w.act(id, action, now_s) })
+    }
+
+    fn ask_test(id: str, now_s: u64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut w => w.ask_test(id, now_s) })
+    }
+
+    fn settings() -> Settings { std.sync.Shared.with_mutex(form, { mut f => f.clone() }) }
+
+    fn apply(plan: Plan, settings: Settings, now_s: u64) {
+        std.sync.Shared.with_mutex(form, { mut f => f = settings.clone() })
+        std.sync.Shared.with_mutex(state, { mut w => w.apply(plan.clone(), now_s) })
+    }
+}

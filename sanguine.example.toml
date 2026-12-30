@@ -1,0 +1,79 @@
+# Every setting there is. You don't need this file: services and alerts can be set up on the
+# dashboard. What is in here, the dashboard shows but can't change.
+# Copy it to sanguine.toml and keep what you want. `sanguine --check` says whether it's right.
+
+[server]
+title = "Homelab"
+bind = "127.0.0.1"          # "0.0.0.0" to reach it from other machines; set a password then
+port = 8420
+# username = "admin"
+# password_env = "SANGUINE_PASSWORD"   # read the password from this variable
+# hosts = ["status.lan"]    # names you open the dashboard by; needed only without a password
+# show_targets = true       # show the addresses being watched, until the dashboard says otherwise
+# workers = 4               # how many checks may run at once
+
+[storage]
+dir = "data"                # two small JSON files
+save_every = 300            # seconds; higher is kinder to SD cards
+
+[[monitor]]
+name = "Router"
+group = "Network"
+type = "tcp"
+host = "192.168.1.1"
+port = 53
+
+[[monitor]]
+name = "Pi-hole"
+group = "Network"
+url = "http://192.168.1.2/admin/"
+depends_on = "router"       # no alert while the router itself is down
+
+# Is the internet reachable at all? Sites that depend on this stay quiet while your own connection is
+# down. It connects to Cloudflare; use any address you trust.
+[[monitor]]
+name = "Internet"
+group = "Internet"
+type = "tcp"
+host = "1.1.1.1"
+port = 443
+depends_on = "router"
+
+[[monitor]]
+name = "My website"
+group = "Internet"
+url = "https://example.com"
+keyword = "Example Domain"
+interval = 300              # be kind to other people's servers
+depends_on = "internet"
+# redirects = 5             # how many to follow; 0 judges the redirect itself
+
+[[monitor]]
+name = "Jellyfin"
+group = "Home apps"
+url = "http://192.168.1.10:8096/health"
+keyword = "Healthy"         # the answer must contain this
+interval = 30               # seconds between checks
+timeout = 5                 # seconds
+retries = 3                 # failures to forgive before calling it down
+status = "200"              # a code, or a range such as "200-399"
+
+# A push monitor waits for the job to report in:
+#   curl -fsS -X POST http://localhost:8420/api/push/TOKEN
+# [[monitor]]
+# name = "Nightly backup"
+# type = "push"
+# token_env = "BACKUP_TOKEN"   # `openssl rand -hex 16` makes one
+# interval = 86400
+# grace = 3600                 # how late it may be, in seconds
+
+# Alerts. Leave these out and the checks are the only thing this machine sends out.
+# [[notify]]
+# name = "My phone"
+# type = "ntfy"
+# url = "http://ntfy.lan/homelab"
+# token_env = "NTFY_TOKEN"
+
+# [[notify]]
+# type = "webhook"             # takes a JSON POST
+# url = "http://192.168.1.10:8123/api/webhook/sanguine"
