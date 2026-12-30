@@ -122,7 +122,10 @@ priv const DELIVER_TRIES: u64 = 290
 priv const DELIVER_WAIT_S: u64 = 300
 /// How often an alert is tried that the other side refuses.
 priv const REFUSED_TRIES: u64 = 5
-priv const KEEP_OUTBOX: u64 = 1000
+/// How many alerts wait for one channel at most. More make room by dropping its oldest.
+priv const KEEP_WAITING: u64 = 1000
+/// No clock that has been set shows less: 2025-01-01.
+priv const CLOCK_SET_S: u64 = 1_735_689_600
 /// How far the clocks may drift apart before the wall clock counts as set.
 priv const CLOCK_SLACK_S: u64 = 30
 
@@ -207,6 +210,8 @@ pub struct World {
     priv news: bool = false,
     priv beats: bool = false,
     priv save_failed: bool = false,
+    /// The alerts dropped since [[World.take_dropped]] last asked.
+    priv dropped: u64 = 0,
     /// Both clocks at the last [[World.tick]].
     priv tick_ms: u64 = 0,
     priv tick_s: u64 = 0,
@@ -366,6 +371,18 @@ priv fn Track.fresh(m: Monitor, saved: [History], epoch: u64, now_s: u64) -> Tra
     Track { monitor: m.clone(), history: move history, reason: move reason, epoch }
 }
 
+/// What was saved, with the pushes moved to the present if the clock had not been set when they came.
+/// The time since the save isn't known then, so it doesn't count as silence.
+pub fn Saved.on_clock(s: Saved, now_s: u64) -> Saved {
+    let moved = s.clone()
+    if s.saved_at == 0 || s.saved_at >= CLOCK_SET_S || now_s < CLOCK_SET_S { return moved }
+    let ahead_s = now_s - s.saved_at
+    for i in 0..moved.monitors.len() {
+        if moved.monitors[i].beat_s != 0 { moved.monitors[i].beat_s += ahead_s }
+    }
+    moved
+}
+
 /// The state at startup: `saved` history for the monitors that still exist, and none for new ones.
 pub fn World.new(move plan: Plan, saved: [History], now_s: u64) -> World {
     let tracks = [Track.fresh(m, saved, 0, now_s) for m in plan.monitors]
@@ -480,9 +497,28 @@ pub fn World.finish(mut w: World, job: Job, outcome: Outcome, now_ms: u64, now_s
 
 /// Puts `n` in the outbox once for every channel.
 pub fn World.post(mut w: World, n: Notice) {
-    for c in w.plan.channels { w.outbox.push(Delivery { channel: c.id.clone(), notice: n.clone() }) }
-    keep_last(mut w.outbox, KEEP_OUTBOX)
+    for c in w.plan.channels {
+        w.outbox.push(Delivery { channel: c.id.clone(), notice: n.clone() })
+        let waiting: u64 = 0
+        let oldest: Option<u64> = .None
+        for i in 0..w.outbox.len() {
+            if w.outbox[i].channel != c.id { continue }
+            waiting += 1
+            if oldest is .None { oldest = .Some(i) }
+        }
+        if waiting > KEEP_WAITING && oldest is .Some(at) {
+            let _ = try w.outbox.remove(at)
+            w.dropped += 1
+        }
+    }
     w.news = true
+}
+
+/// How many alerts were dropped unsent since the last call.
+pub fn World.take_dropped(mut w: World) -> u64 {
+    let n = w.dropped
+    w.dropped = 0
+    n
 }
 
 /// The next alert to send, if one is due. A channel gets its alerts one at a time and in order, so
@@ -572,6 +608,9 @@ pub fn World.tested(mut w: World, id: str, fault: str, now_s: u64) {
 /// Notices when the wall clock was set, as it is on a small computer that starts without one, and
 /// moves the pushes along: a job isn't late because of that. Sleep counts the same, since nothing can
 /// report in then.
+///
+/// It goes before anything else that reads or writes the time of a push, or a push that came after
+/// the clock was set would be moved too.
 pub fn World.tick(mut w: World, now_ms: u64, now_s: u64) {
     if w.tick_s != 0 {
         let expected_s = w.tick_s + now_ms.saturating_sub(w.tick_ms) / 1000

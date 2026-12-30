@@ -343,6 +343,60 @@ test "a clock that is set makes no job late" {
     assert late.len() == 1
 }
 
+test "a push that comes right after the clock was set is not moved again" {
+    let m = Monitor { id: "job", name: "Job", kind: Kind.Push, token: "0123456789abcdef", interval_s: 100, grace_s: 10 }
+    provide { Registry.Live(world_of([m]), Settings {}) } {
+        let _ = Registry.claim(0, 1000)
+        assert Registry.beat("0123456789abcdef", 0, 1000)
+        // The clock is set, and the job reports before a worker looks.
+        assert Registry.beat("0123456789abcdef", 20_000, 1_798_574_400)
+        assert Registry.claim(20_250, 1_798_574_400).notices.is_empty()
+        assert Registry.claim(120_000, 1_798_574_500).notices.is_empty()
+        assert Registry.claim(140_000, 1_798_574_520).notices.len() == 1
+    }
+}
+
+test "a job that reported before the clock was set is not late after a restart" {
+    let m = Monitor { id: "job", name: "Job", kind: Kind.Push, token: "0123456789abcdef", interval_s: 100, grace_s: 10 }
+    let first = world_of([m.clone()])
+    assert first.beat("0123456789abcdef", 1000)
+    let .Some(text) = first.save_text(0, 1040, true) else { assert false; return }
+    let saved = std.json.decode<Saved>(text)?
+
+    let now: u64 = 1_798_574_400
+    let moved = saved.on_clock(now)
+    assert moved.monitors[0].beat_s == now - 40
+    let second = World.new(Plan { monitors: [m] }, moved.monitors.view_of(), now)
+    let late: Vec<Notice> = []
+    let _ = second.claim(0, now, mut late)
+    assert late.is_empty()
+    let _ = second.claim(80_000, now + 80, mut late)
+    assert late.len() == 1
+
+    // With a clock that was right, the time in between is silence.
+    let right = Saved { version: SAVED_VERSION, saved_at: now, monitors: saved.monitors.clone() }
+    assert right.on_clock(now + 500).monitors[0].beat_s == 1000
+}
+
+test "a channel out of reach costs no other channel its alerts" {
+    let w = World.new(Plan { channels: [phone(), pager()] }, [], 1000)
+    let slow: Option<Parcel> = .None
+    for i in 0..1001u64 {
+        w.post(Notice { id: "nas", name: "NAS", up: false, reason: "$i", down_s: 0, at: 1000 })
+        if i == 0 { slow = w.next_parcel(1000) }
+        // The phone hangs, and everything still reaches the pager.
+        let .Some(p) = w.next_parcel(1000) else { assert false; return }
+        assert p.channel.id == "pager" && p.notice.reason == "$i"
+        assert !w.delivered(p, Receipt {}, 1000)
+    }
+    assert w.take_dropped() == 1 && w.take_dropped() == 0
+    let .Some(first) = slow else { assert false; return }
+    assert first.channel.id == "phone"
+    assert !w.delivered(first, Receipt { fault: "timed out" }, 1000)
+    let .Some(p) = w.next_parcel(1000) else { assert false; return }
+    assert p.channel.id == "phone" && p.notice.reason == "1"
+}
+
 test "a channel that is removed takes its alerts and tests with it" {
     let w = World.new(Plan { monitors: [web("NAS")], channels: [phone()] }, [], 1000)
     w.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 1000 })

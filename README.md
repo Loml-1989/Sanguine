@@ -14,7 +14,7 @@ It is also there to play with: tap the drop to splash it, or hold it and pull. C
 - Checks **HTTP** and HTTPS addresses (status and keyword, following redirects), **TCP** ports, and **push** monitors for cron jobs and backups
 - Forgives a set number of failures before it calls a service down, looking again after 10 seconds
 - Knows the difference between "the site is down" and "my internet is down" (`depends_on`)
-- Alerts through **ntfy** or a JSON **webhook**, both of which you can host yourself. An alert that can't be delivered is tried again for about a day, also after a restart, and never holds up the checks
+- Alerts through **ntfy** or a JSON **webhook**, both of which you can host yourself. An alert that can't be delivered is tried again for about a day, also after a restart, and never holds up the checks. Up to 1000 wait for each channel; beyond that its oldest are dropped, and the log says so
 - Is set up **from the dashboard**: add, edit, pause and mute services, choose where alerts go and send a test, all without a restart or a settings file
 - Finds a service by typing `/`, shows only what is down, sorts by speed or uptime, and lists recent outages
 - Keeps 90 days of history. Outages, alerts and pauses are on disk within seconds; after a power cut, up to 5 minutes of response times may be missing

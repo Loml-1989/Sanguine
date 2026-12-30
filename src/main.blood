@@ -24,7 +24,7 @@ pub fn wall_s() -> u64 needs { std.sys.Clock } {
 }
 
 /// The monotonic clock in milliseconds.
-priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 /// Writes `text` to stderr with the time in front.
 pub fn log_line(text: str) needs { std.sys.Clock, std.sys.Stdio } {
@@ -101,6 +101,8 @@ priv fn send_alerts(stop: std.sync.Atomic<bool>) needs { Registry, http.Client, 
 priv fn keep_saving(stop: std.sync.Atomic<bool>, dir: str) needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     while !stop.load(std.sync.Ordering.Acquire) {
         save_now(dir, false)
+        let dropped = Registry.take_dropped()
+        if dropped > 0 { log_line("too many alerts are waiting to be sent; dropped the $dropped oldest") }
         std.sys.Clock.sleep(std.time.millis(250))
     }
     // At once, since a slow check may outlast a container's patience.
@@ -118,7 +120,7 @@ priv fn run(config: Config) -> u8
     needs { http.Client, Pages, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks }
     fails { Stop }
 {
-    let saved = load_history(config.data_dir) catch { StoreError { message } => fail Stop { message } }
+    let found = load_history(config.data_dir) catch { StoreError { message } => fail Stop { message } }
     let (settings, plan) = read_plan(config)?
     // Watching for signals starts before any other thread does, so that none of them takes one.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { message: "can't watch for signals: $e" } }
@@ -135,7 +137,10 @@ priv fn run(config: Config) -> u8
         log_line("note: anyone on your network can open the dashboard, because no password is set; it can't be used to change settings until one is")
     }
 
-    let world = World.new(move plan, saved.monitors.view_of(), wall_s())
+    let now_s = wall_s()
+    let saved = found.on_clock(now_s)
+    let world = World.new(move plan, saved.monitors.view_of(), now_s)
+    world.tick(now_ms(), now_s)
     world.resume_outbox(saved.outbox.view_of())
     provide { Registry.Live(move world, move settings) } {
         let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)

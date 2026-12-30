@@ -18,20 +18,22 @@ pub shareable service Registry {
     fn next_test() -> Option<Channel>
     fn tested(id: str, fault: str, now_s: u64)
     /// Takes a push. Answers whether `token` belongs to a monitor.
-    fn beat(token: str, now_s: u64) -> bool
+    fn beat(token: str, now_ms: u64, now_s: u64) -> bool
     fn snapshot(now_s: u64) -> Snapshot
     /// The state file's text when it's time to save it.
     fn save_text(now_ms: u64, now_s: u64, force: bool) -> Option<str>
     /// Says that the last text could not be written.
     fn save_again()
-    fn act(id: str, action: Action, now_s: u64) -> bool
+    /// How many alerts were dropped unsent since the last call.
+    fn take_dropped() -> u64
+    fn act(id: str, action: Action, now_ms: u64, now_s: u64) -> bool
     fn ask_test(id: str, now_s: u64) -> bool
     fn settings() -> Settings
     /// Reserves the settings for one change made to `revision`, until `end_change`.
     fn begin_change(revision: u64) -> bool
     fn end_change()
     /// Starts working to `plan`, which `settings` led to.
-    fn apply(plan: Plan, settings: Settings, now_s: u64)
+    fn apply(plan: Plan, settings: Settings, now_ms: u64, now_s: u64)
 }
 
 /// What a worker is given to do.
@@ -81,8 +83,11 @@ pub layer Registry.Live(move world: World, move first: Settings): Registry {
         std.sync.Shared.with_mutex(state, { mut w => w.tested(id, fault, now_s) })
     }
 
-    fn beat(token: str, now_s: u64) -> bool {
-        std.sync.Shared.with_mutex(state, { mut w => w.beat(token, now_s) })
+    fn beat(token: str, now_ms: u64, now_s: u64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut w =>
+            w.tick(now_ms, now_s)
+            w.beat(token, now_s)
+        })
     }
 
     fn snapshot(now_s: u64) -> Snapshot {
@@ -90,13 +95,21 @@ pub layer Registry.Live(move world: World, move first: Settings): Registry {
     }
 
     fn save_text(now_ms: u64, now_s: u64, force: bool) -> Option<str> {
-        std.sync.Shared.with_mutex(state, { mut w => w.save_text(now_ms, now_s, force) })
+        std.sync.Shared.with_mutex(state, { mut w =>
+            w.tick(now_ms, now_s)
+            w.save_text(now_ms, now_s, force)
+        })
     }
 
     fn save_again() { std.sync.Shared.with_mutex(state, { mut w => w.save_again() }) }
 
-    fn act(id: str, action: Action, now_s: u64) -> bool {
-        std.sync.Shared.with_mutex(state, { mut w => w.act(id, action, now_s) })
+    fn take_dropped() -> u64 { std.sync.Shared.with_mutex(state, { mut w => w.take_dropped() }) }
+
+    fn act(id: str, action: Action, now_ms: u64, now_s: u64) -> bool {
+        std.sync.Shared.with_mutex(state, { mut w =>
+            w.tick(now_ms, now_s)
+            w.act(id, action, now_s)
+        })
     }
 
     fn ask_test(id: str, now_s: u64) -> bool {
@@ -111,8 +124,9 @@ pub layer Registry.Live(move world: World, move first: Settings): Registry {
 
     fn end_change() { std.sync.Shared.with_mutex(state, { mut w => w.end_change() }) }
 
-    fn apply(plan: Plan, settings: Settings, now_s: u64) {
+    fn apply(plan: Plan, settings: Settings, now_ms: u64, now_s: u64) {
         std.sync.Shared.with_mutex(state, { mut w =>
+            w.tick(now_ms, now_s)
             w.apply(plan.clone(), now_s)
             w.set_settings(settings.clone())
         })

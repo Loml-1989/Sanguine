@@ -142,7 +142,7 @@ priv fn make_change(config: Config, asked: Settings) -> http.Response needs { Re
             return refuse(500, "the settings could not be saved: $e")
         },
     }
-    Registry.apply(plan, next, wall_s())
+    Registry.apply(plan, next, now_ms(), wall_s())
     http.Response.json(200, settings_view(config))
 }
 
@@ -153,7 +153,7 @@ priv fn act_on(id: str, name: str) -> http.Response needs { Registry, std.sys.Cl
         "resume" => Action.Resume,
         _ => return refuse(404, "there is no such action"),
     }
-    if Registry.act(id, action, wall_s()) { done() } else { refuse(404, "that monitor no longer exists") }
+    if Registry.act(id, action, now_ms(), wall_s()) { done() } else { refuse(404, "that monitor no longer exists") }
 }
 
 /// Mutes a monitor for `minutes`, or unmutes it for 0.
@@ -161,7 +161,7 @@ priv fn mute(id: str, minutes: str) -> http.Response needs { Registry, std.sys.C
     let n = std.num.parse_u64(minutes) ?? std.u64.MAX
     if n > 525_600 { return refuse(422, "a mute lasts up to a year") }
     let until = if n == 0 { 0 } else { wall_s() + n * 60 }
-    if Registry.act(id, Action.MuteUntil(until), wall_s()) { done() } else { refuse(404, "that monitor no longer exists") }
+    if Registry.act(id, Action.MuteUntil(until), now_ms(), wall_s()) { done() } else { refuse(404, "that monitor no longer exists") }
 }
 
 /// Serves the dashboard and carries out what is asked on it.
@@ -234,7 +234,7 @@ pub layer App.Dashboard(move config: Config): http.App needs { Registry, std.sys
             mute(req.param(0) ?? "", req.param(1) ?? "")
         } else if route == TEST {
             if Registry.ask_test(req.param(0) ?? "", wall_s()) { done() } else { refuse(404, "save the channel first, then test it") }
-        } else if Registry.beat(req.param(0) ?? "", wall_s()) {
+        } else if Registry.beat(req.param(0) ?? "", now_ms(), wall_s()) {
             http.Response.text(200, "ok\n")
         } else {
             http.Response.status(404)
