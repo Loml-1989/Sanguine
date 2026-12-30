@@ -1,0 +1,5 @@
+/// The dashboard drop. Simulation copied from scene/pulse.blood; wasm exports omitted.
+Package {
+    name: "pulse"
+    caps: []
+}

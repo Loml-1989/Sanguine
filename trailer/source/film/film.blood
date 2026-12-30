@@ -1,0 +1,253 @@
+/// The cut. The heart beats every 1.25 seconds, and nothing happens off the beat.
+namespace film
+
+pub const FPS: f32 = 60.0
+pub const LENGTH: f32 = 37.5
+pub const FRAMES: u64 = 2250
+
+/// When the heart skips, and when the service comes back.
+pub const DIES: f32 = 10.0
+pub const BACK: f32 = 20.0
+pub const STUMBLES: [f32; 3] = [12.5, 15.0, 18.75]
+/// When the drop throws a string of drops.
+pub const JETS: [f32; 4] = [4.6, 25.6, 27.4, 31.1]
+
+const FACTS: f32 = 25.0
+const HOME: f32 = 32.5
+const NAMES: [str; 8] = ["Router", "Pi-hole", "Internet", "NAS", "Jellyfin", "Photos", "Website", "Backup"]
+
+pub struct Kit { pub black: FaceBytes, pub bold: FaceBytes, pub medium: FaceBytes }
+
+/// A view in layout units, and what the light does in it.
+@derive(Copy)
+struct View { x: f32, y: f32, unit: f32, at_x: f32, at_y: f32, mood: f32 }
+
+fn view(x: f32, y: f32, unit: f32, at_x: f32, at_y: f32, mood: f32) -> View { View { x, y, unit, at_x, at_y, mood } }
+
+fn View.to(a: View, b: View, k: f32) -> View {
+    // Zoom by equal factors in equal times, or a pull back seems to brake.
+    let unit = a.unit * std.f32.pow(b.unit / a.unit, k)
+    view(lerp(a.x, b.x, k), lerp(a.y, b.y, k), unit, lerp(a.at_x, b.at_x, k), lerp(a.at_y, b.at_y, k), lerp(a.mood, b.mood, k))
+}
+
+fn camera(t: f32, nas: V3) -> View {
+    let whole = view(1370.0, 520.0, 345.0, 0.0, 0.0, 1.0)
+    let board = view(1450.0, 385.0, 300.0, 0.0, 0.0, 1.0)
+    if t < 3.4 {
+        let skin = view(960.0, 540.0, 1150.0, lerp(-0.62, -0.30, t / 3.0), lerp(0.62, 0.40, t / 3.0), 1.0)
+        return skin.to(whole, ease(along(t, 2.2, 3.4)))
+    }
+    if t < DIES { return whole.to(board, ease(along(t, 7.1, 7.9))) }
+    if t < 12.5 { return view(960.0, 540.0, 880.0, nas.x, nas.y, 1.0).to(view(960.0, 540.0, 1500.0, nas.x, nas.y, 0.9), ease(along(t, DIES, 12.7))) }
+    if t < 15.0 {
+        let shake = std.f32.exp(-(t - 12.5) * 7.0) * 26.0
+        return view(1450.0 + shake * std.f32.sin(t * 71.0), 385.0 + shake * std.f32.cos(t * 83.0), 300.0, 0.0, 0.0, 0.8)
+    }
+    if t < 17.5 { return view(520.0, 330.0, 620.0, nas.x, nas.y, 0.50) }
+    if t < BACK { return view(960.0, 575.0, 700.0, nas.x, nas.y, 0.42).to(view(960.0, 575.0, 1000.0, nas.x, nas.y, 0.34), along(t, 17.5, BACK)) }
+    if t < FACTS { return view(1090.0, 500.0, 420.0, 0.0, 0.0, 1.0).to(view(1430.0, 470.0, 320.0, 0.0, 0.0, 1.0), ease(along(t, BACK, 22.6))) }
+    let k = along(t, FACTS, HOME) * 6.0
+    let in_shot = k - std.f32.floor(k)
+    if k < 1.0 { view(960.0, 540.0, 1050.0, 0.10 + 0.10 * in_shot, 0.30, 1.0) }
+    else if k < 2.0 { view(1690.0, 540.0, 500.0 + 25.0 * in_shot, 0.0, 0.0, 1.0) }
+    else if k < 3.0 { view(1530.0, 520.0, 320.0 + 14.0 * in_shot, 0.0, 0.0, 1.0) }
+    else if k < 4.0 { view(960.0, 540.0, 1250.0, -0.45 - 0.10 * in_shot, -0.35, 1.0) }
+    else if k < 5.0 { view(1580.0, 560.0, 200.0 + 12.0 * in_shot, 0.0, 0.0, 1.0) }
+    else if k < 6.0 { view(960.0, 540.0, 1080.0 - 90.0 * in_shot, 0.25, -0.20, 1.0) }
+    else { view(960.0, 420.0, 420.0, 0.0, 0.0, 0.75) }
+}
+
+/// A line that rises onto its baseline at `on` and is gone after `off`.
+fn title(mut f: Frame, face: FaceBytes, s: str, x: f32, y: f32, size: f32, col: V3, t: f32, on: f32, off: f32) fails { text.font.Error } {
+    if t < on || t >= off { return () }
+    f.text(face, s, x, y, size, col, 1.0 - along(t, off - 0.16, off), settle((t - on) / 0.55 + 0.05))?
+}
+
+/// A pill with a name in it, `y` being its top.
+fn pill(mut f: Frame, k: Kit, s: str, x: f32, y: f32, size: f32, back: V3, front: V3, a: f32, pop: f32) fails { text.font.Error } {
+    if a <= 0.0 || pop <= 0.0 { return () }
+    let z = size * pop
+    let w = k.bold.width(s, z)? + z * 1.15
+    f.round_box(x - w * 0.5, y, w, z * 1.62, z, back, a, 1.0)
+    f.text_mid(k.bold, s, x, y + z * 1.16, z, front, a, 1.0)?
+}
+
+/// The names of the cells, one on every half beat.
+fn names(mut f: Frame, k: Kit, cells: [Cell], l: Lens, t: f32) fails { text.font.Error } {
+    let gone = 1.0 - along(t, 6.95, 7.15)
+    for i in 0..8u64 {
+        let on = 3.4375 + i.to_f32() * 0.3125
+        if t < on { continue }
+        let (x, y) = l.place(cells[i].at)
+        let below = y / f.s + cells[i].size * l.unit / f.s * 0.98
+        pill(mut f, k, NAMES[i], x / f.s, below, 30.0, bone(), v3(0.29, 0.03, 0.08), gone, spring((t - on) / 0.5))?
+    }
+}
+
+/// Answer times as a card shows them, before and after the service died.
+fn pulse_line(i: f32, dead: bool, x: f32, y: f32, w: f32, t: f32) -> Vec<(f32, f32)> {
+    let out = Vec.with_capacity<(f32, f32)>(40)
+    for p in 0..40u32 {
+        let n = p.to_f32() + std.f32.floor(t * 3.2)
+        let bump = hash2(n * 0.0137 + i * 0.31, i * 0.77)
+        let high = 14.0 + 26.0 * bump + (if bump > 0.88 { 26.0 } else { 0.0 })
+        out.push((x + w * p.to_f32() / 39.0, y - (if dead && p > 24 { 2.0 } else { high })))
+    }
+    out
+}
+
+fn card(mut f: Frame, k: Kit, name: str, since: str, i: f32, x: f32, y: f32, dead: bool, flash: f32, t: f32) fails { text.font.Error } {
+    let back = if dead { v3(0.86, 0.085, 0.19).mix(v3(1.0, 0.75, 0.70), flash) } else { v3(0.150, 0.034, 0.058) }
+    f.round_box(x, y, 570.0, 330.0, 34.0, back, 0.96, 1.0)
+    f.text(k.bold, name, x + 38.0, y + 72.0, 46.0, ink(), 1.0, 1.0)?
+    f.text(k.medium, since, x + 38.0, y + 130.0, 33.0, if dead { ink() } else { soft() }, 1.0, 1.0)?
+    if dead { pill(mut f, k, "Down", x + 478.0, y + 30.0, 31.0, bone(), v3(0.29, 0.03, 0.08), 1.0, 1.0)? }
+    else { pill(mut f, k, "Up", x + 494.0, y + 30.0, 31.0, v3(0.33, 0.045, 0.095), v3(1.0, 0.72, 0.70), 1.0, 1.0)? }
+    let line = pulse_line(i, dead, x + 38.0, y + 262.0, 494.0, t)
+    f.stroke(line, 5.0, if dead { ink() } else { red().mix(v3(1.0, 0.25, 0.30), 0.3) }, 1.0)
+}
+
+/// The dashboard as it is, only larger, to be read on a phone.
+fn dashboard(mut f: Frame, k: Kit, t: f32, on: f32, off: f32, dead: bool) needs { std.tasks.Tasks } fails { text.font.Error } {
+    if t < on || t >= off { return () }
+    f.text(k.bold, "My services", 122.0, 92.0, 40.0, ink(), along(t, on, on + 0.3), 1.0)?
+    let mark = along(t, on, on + 0.3)
+    emblem(mut f, 90.0, 83.0, 15.0, 0.0, mark, true)
+    let flash = std.f32.exp(-(t - on) * 6.0)
+    for i in 0..3u32 {
+        let n = i.to_f32()
+        let up = if dead { 1.0 } else { settle((t - on - 0.10 - n * 0.1) / 0.75) }
+        if up <= 0.0 { continue }
+        let y = 760.0 + (1.0 - up) * 380.0
+        let x = 72.0 + n * 603.0
+        if i == 0 { card(mut f, k, "NAS", if dead { "Timed out while connecting" } else { "For 41 days" }, 1.0, x, y, dead, flash, t)? }
+        else if i == 1 { card(mut f, k, "Router", "For 96 days", 2.0, x, y, false, 0.0, t)? }
+        else { card(mut f, k, "Jellyfin", "For 28 days", 3.0, x, y, false, 0.0, t)? }
+    }
+    if dead { f.text(k.black, "NAS is down", 72.0, 640.0, 164.0, ink(), 1.0, 1.0)? }
+    else { title(mut f, k.black, "All 8 are up", 72.0, 640.0, 160.0, ink(), t, on + 0.15, off)? }
+}
+
+/// A phone on the nightstand. The alert is what ntfy shows.
+fn phone(mut f: Frame, k: Kit, t: f32) needs { std.tasks.Tasks } fails { text.font.Error } {
+    let lit = along(t, 15.55, 15.75)
+    let buzz = if (t > 15.625 && t < 15.86) || (t > 15.98 && t < 16.24) { 1.0f32 } else { 0.0f32 }
+    let x = 1190.0 + buzz * 7.0 * std.f32.sin(t * 190.0)
+    let y = 110.0 + (1.0 - settle((t - 14.85) / 0.8)) * 160.0
+    f.round_box(x - 30.0, y + 20.0, 680.0, 1300.0, 110.0, v3(0.0, 0.0, 0.0), 0.75, 90.0)
+    f.round_box(x - 100.0, y - 90.0, 820.0, 1300.0, 200.0, v3(0.60, 0.10, 0.14), 0.16 * lit, 220.0)
+    f.round_box(x, y, 620.0, 1300.0, 92.0, v3(0.30, 0.22, 0.24), 1.0, 1.0)
+    f.round_box(x + 4.0, y + 4.0, 612.0, 1300.0, 88.0, v3(0.020, 0.012, 0.016), 1.0, 1.0)
+    f.round_box(x + 20.0, y + 20.0, 580.0, 1300.0, 74.0, v3(0.030, 0.008, 0.014).mix(v3(0.135, 0.022, 0.042), lit), 1.0, 1.0)
+    f.round_box(x + 235.0, y + 42.0, 150.0, 40.0, 20.0, v3(0.0, 0.0, 0.0), 1.0, 1.0)
+    f.text_mid(k.black, "3:12", x + 310.0, y + 270.0, 170.0, ink(), 0.10 + 0.90 * lit, 1.0)?
+    f.text_mid(k.medium, "Tuesday night", x + 310.0, y + 335.0, 38.0, soft(), lit, 1.0)?
+    let drop = spring((t - 15.625) / 0.7)
+    if t >= 15.625 {
+        let cy = y + 400.0 - (1.0 - drop) * 130.0
+        let a = along(t, 15.625, 15.75)
+        f.round_box(x + 38.0, cy + 8.0, 544.0, 226.0, 40.0, v3(0.0, 0.0, 0.0), 0.5 * a, 30.0)
+        f.round_box(x + 38.0, cy, 544.0, 226.0, 40.0, v3(0.96, 0.90, 0.88), a, 1.0)
+        f.round_box(x + 64.0, cy + 30.0, 74.0, 74.0, 20.0, v3(0.11, 0.015, 0.035), a, 1.0)
+        emblem(mut f, x + 101.0, cy + 76.0, 17.0, 0.0, a, false)
+        f.text(k.black, "Service down", x + 160.0, cy + 82.0, 46.0, v3(0.14, 0.02, 0.05), a, 1.0)?
+        f.text(k.medium, "NAS is down: timed out", x + 66.0, cy + 148.0, 38.0, v3(0.30, 0.10, 0.13), a, 1.0)?
+        f.text(k.medium, "while connecting", x + 66.0, cy + 194.0, 38.0, v3(0.30, 0.10, 0.13), a, 1.0)?
+    }
+}
+
+/// The line of answer times: flat, one weak attempt, then the way back up.
+fn flatline(mut f: Frame, t: f32) {
+    if t < 17.5 || t >= BACK { return () }
+    let head = (t - 17.4) / 2.6 * 1960.0
+    let line = Vec.with_capacity<(f32, f32)>(320)
+    for i in 0..=320u32 {
+        let x = i.to_f32() / 320.0 * head
+        let at = 17.4 + x / 1960.0 * 2.6
+        let q = (at - 18.80) / 0.045
+        let p = (at - 18.92) / 0.040
+        let rise = along(at, 19.72, 20.0)
+        line.push((x, 905.0 - 120.0 * std.f32.exp(-q * q) + 60.0 * std.f32.exp(-p * p) - 620.0 * rise * rise * rise))
+    }
+    f.stroke(line, 7.0, v3(1.0, 0.70, 0.66), 1.0)
+    let (x, y) = line[320]
+    f.round_box(x - 13.0, y - 13.0, 26.0, 26.0, 13.0, v3(1.5, 1.2, 1.15), 1.0, 1.0)
+}
+
+fn words(mut f: Frame, k: Kit, t: f32) fails { text.font.Error } {
+    title(mut f, k.black, "Your homelab", 96.0, 790.0, 180.0, ink(), t, 0.30, 2.40)?
+    title(mut f, k.black, "has a pulse.", 96.0, 970.0, 180.0, ink(), t, 1.25, 2.40)?
+    title(mut f, k.black, "Every service", 96.0, 520.0, 116.0, ink(), t, 3.125, 7.1)?
+    title(mut f, k.black, "is a living cell.", 96.0, 645.0, 116.0, ink(), t, 3.4375, 7.1)?
+    title(mut f, k.black, "You'll know.", 96.0, 930.0, 172.0, ink(), t, 16.25, 17.5)?
+    title(mut f, k.black, "Checking again", 96.0, 150.0, 100.0, soft(), t, 17.6, BACK)?
+    title(mut f, k.black, "NAS is up", 96.0, 860.0, 190.0, ink(), t, 21.25, 24.9)?
+    title(mut f, k.medium, "And you hear about that too.", 102.0, 950.0, 58.0, soft(), t, 21.875, 24.9)?
+    let facts: [str; 6] = ["Websites.", "Ports.", "Backups.", "One program.", "Under 10 MB", "No telemetry."]
+    for i in 0..6u64 {
+        let on = FACTS + i.to_f32() * 1.25
+        let size: f32 = [270.0f32, 270.0, 224.0, 224.0, 190.0, 224.0][i]
+        title(mut f, k.black, facts[i], 90.0, if i == 4 { 540.0 } else { 635.0 }, size, ink(), t, on, on + 1.25)?
+        if i == 4 { title(mut f, k.black, "of memory.", 90.0, 730.0, size, ink(), t, on + 0.15, on + 1.25)? }
+    }
+}
+
+fn last_drop(mut f: Frame, t: f32) needs { std.tasks.Tasks } {
+    if t < HOME { return () }
+    let fall = along(t, HOME + 0.10, HOME + 0.625)
+    let y = lerp(-320.0, 400.0, fall * fall)
+    let since = t - HOME - 0.625
+    let squash = if since < 0.0 { -0.12 * fall } else { 0.34 * std.f32.exp(-since * 5.5) * std.f32.cos(since * 17.0) }
+    let beat = if since > 0.6 { 0.035 * heart_at(t) } else { 0.0 }
+    emblem(mut f, 960.0, y, 140.0 * (1.0 + beat), squash, 1.0, false)
+}
+
+fn end_card(mut f: Frame, k: Kit, t: f32) fails { text.font.Error } {
+    let since = t - HOME - 0.625
+    let up = settle((since - 0.05) / 0.6)
+    if since > 0.05 { f.text_mid(k.black, "Sanguine", 960.0, 750.0, 200.0, ink(), 1.0, up)? }
+    if since > 0.60 { f.text_mid(k.bold, "Uptime monitor, written in Blood", 960.0, 845.0, 58.0, bone(), 1.0, settle((since - 0.60) / 0.6))? }
+    if since > 1.22 { f.text_mid(k.medium, "github.com/Loml-1989/Sanguine", 960.0, 960.0, 52.0, soft(), 1.0, settle((since - 1.22) / 0.6))? }
+}
+
+fn heart_at(t: f32) -> f32 {
+    let p = std.f32.fract(t / 1.25)
+    let a = p / 0.055
+    let b = (p - 0.24) / 0.065
+    let c = (p - 1.0) / 0.055
+    std.f32.exp(-a * a) + std.f32.exp(-c * c) + 0.55 * std.f32.exp(-b * b)
+}
+
+/// Paints the film at `t`.
+pub fn paint(mut f: Frame, d: Drop, k: Kit, t: f32) needs { std.tasks.Tasks } fails { text.font.Error } {
+    let c = camera(t, d.nas)
+    let beat = d.beat()
+    let near = 1.0 + 0.012 * beat
+    let l = Lens { x: c.x * f.s, y: c.y * f.s, unit: c.unit * f.s * near, at_x: c.at_x, at_y: c.at_y }
+    let beads = if t < HOME { d.beads() } else { [] }
+    let cells = if t < HOME { d.cells(t) } else { [] }
+    let pool = melt(beads, l, f.w, f.h)
+    pour(mut f, pool, cells, l, t, beat, c.mood)
+    draw_cells(mut f, pool, cells, l, c.mood)
+    if t < 2.9 { f.defocus(26.0 * (1.0 - along(t, 2.3, 2.9)), 0.42, 0.24) }
+    if t >= DIES && t < 12.5 { f.defocus(22.0, 0.5, 0.26) }
+    if t >= 15.0 && t < 17.5 { f.defocus(64.0, 0.5, 0.0) }
+    flatline(mut f, t)
+    last_drop(mut f, t)
+    // Darkness behind the words, where they lie on the blood.
+    if t < 3.0 { f.round_box(-300.0, 560.0, 1700.0, 900.0, 300.0, night(), 0.60 * (1.0 - along(t, 2.2, 3.0)), 420.0) }
+    if t >= BACK && t < FACTS { f.round_box(-400.0, 690.0, 1250.0, 700.0, 240.0, night(), 0.88 * along(t, 21.0, 21.5), 300.0) }
+    if t >= FACTS && t < HOME { f.round_box(-400.0, 330.0, 2000.0, 480.0, 240.0, night(), 0.42, 420.0) }
+    let gain: f32 = 1.0
+    if t < 0.5 { gain = along(t, 0.0, 0.5) }
+    if t >= BACK { gain += 0.9 * std.f32.exp(-(t - BACK) * 7.0) }
+    if t >= FACTS && t < HOME { gain += 0.22 * std.f32.exp(-std.f32.fract(t / 1.25) * 1.25 * 9.0) }
+    f.finish(1.0 + (if t >= BACK { 1.6 * std.f32.exp(-(t - BACK) * 3.0) } else { 0.0 }), gain, t)
+    if t < DIES { names(mut f, k, cells, l, t)? }
+    dashboard(mut f, k, t, 7.5, DIES, false)?
+    dashboard(mut f, k, t, 12.5, 15.0, true)?
+    if t >= 15.0 && t < 17.5 { phone(mut f, k, t)? }
+    words(mut f, k, t)?
+    end_card(mut f, k, t)?
+    f.wash(v3(0.0, 0.0, 0.0), along(t, 36.7, 37.4))
+}

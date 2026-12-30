@@ -1,0 +1,56 @@
+/// The Sanguine trailer. Every picture and every sound comes from this program.
+///
+///   film still SECONDS FILE.ppm [WIDTH HEIGHT]
+///   film video [WIDTH HEIGHT [FROM TO]]          raw rgb24 frames on stdout
+///   film sound FILE.wav
+namespace film
+
+const HELP: str = "film still SECONDS FILE.ppm [WIDTH HEIGHT]\nfilm video [WIDTH HEIGHT [FROM TO]]\nfilm sound FILE.wav"
+
+fn number(args: [str], i: u64, other: f32) -> f32 {
+    if i < args.len() { (std.num.parse_f64(args[i]) ?? 0.0).to_f32() } else { other }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, text.font.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let what = if args.is_empty() { "" } else { args[0].clone() }
+        if what == "sound" && args.len() == 2 {
+            std.sys.Fs.write(args[1], wav(1.15).into_vec())?
+            return 0
+        }
+        let still = what == "still" && args.len() >= 3
+        if !still && what != "video" {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        let kit = Kit {
+            black: FaceBytes { bytes: std.sys.Fs.read("RedHatDisplay-Black.ttf")? }
+            bold: FaceBytes { bytes: std.sys.Fs.read("RedHatDisplay-Bold.ttf")? }
+            medium: FaceBytes { bytes: std.sys.Fs.read("RedHatDisplay-Medium.ttf")? }
+        }
+        let size: u64 = if still { 3 } else { 1 }
+        let frame = Frame.new(number(args, size, 1920.0).to_u64(), number(args, size + 1, 1080.0).to_u64())
+        let bytes = Vec.filled<u8>(frame.w * frame.h * 3, 0)
+        let first = if still { (number(args, 1, 0.0) * FPS).to_u64() } else { number(args, 3, 0.0).to_u64() }
+        let end = if still { first + 1 } else { std.num.min(number(args, 4, FRAMES.to_f32()).to_u64(), FRAMES) }
+        let drop = Drop.new()
+        // The simulation always runs from the start, so that any part fits the others.
+        for i in 0..end {
+            let t = i.to_f32() / FPS
+            drop.advance(t)
+            if i < first { continue }
+            paint(mut frame, drop, kit, t)?
+            frame.pack(mut bytes)
+            if still {
+                let out = std.bytes.Bytes.new()
+                out.push_str("P6 ${frame.w} ${frame.h} 255\n")
+                out.push_bytes(bytes)
+                std.sys.Fs.write(args[2], out.into_vec())?
+            } else {
+                std.sys.Stdio.write_out(bytes)?
+            }
+        }
+        0
+    }
+}

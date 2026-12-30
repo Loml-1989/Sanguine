@@ -1,0 +1,143 @@
+/// The red cells: real blood cells when a service is up, dried and spiky when it is down.
+namespace film
+
+@derive(Copy)
+struct Dot { x: f32, y: f32, z: f32, n: V3, rim: f32 }
+
+@derive(Copy)
+struct Pose { x: V3, y: V3, z: V3 }
+
+fn Pose.turned(o: Pose, p: V3) -> V3 { o.x.mul(p.x).add(o.y.mul(p.y)).add(o.z.mul(p.z)) }
+
+/// The shape at `u` (around) and `v` (from pole to pole).
+fn shape(u: f32, v: f32, dry: f32) -> V3 {
+    let a = u * std.f32.TAU
+    let f = v * std.f32.PI
+    let r = std.f32.sin(f)
+    let c = std.f32.cos(f)
+    let r2 = r * r
+    // The Evans-Fung profile of a human red blood cell.
+    let h = 0.62 * c * (0.207 + 2.003 * r2 - 1.123 * r2 * r2)
+    let live = v3(r * std.f32.cos(a), r * std.f32.sin(a), h)
+    if dry <= 0.001 { return live }
+    let spikes = std.f32.pow(std.f32.abs(std.f32.sin(a * 4.0) * std.f32.sin(f * 5.0)), 1.7) * std.f32.smoothstep(0.0, 0.35, r)
+    let dead = v3(live.x, live.y, c).mul(0.64 * (1.0 + 0.58 * spikes))
+    live.mix(dead, dry)
+}
+
+fn skin_of(n: V3, dry: f32, rim_at: f32) -> V3 {
+    let r = v3(2.0 * n.x * n.z, 2.0 * n.y * n.z, 2.0 * n.z * n.z - 1.0)
+    let light = v3(-0.445, 0.712, 0.544)
+    let lit = std.f32.max(0.0, (n.dot(light) + 0.40) / 1.40)
+    let rim = 1.0 - std.f32.max(0.0, n.z)
+    let base = v3(1.0, 0.125, 0.105).mix(v3(1.0, 0.885, 0.810), dry)
+    // The hollow in the middle is thinner, so more light comes through.
+    let hollow = (1.0 - std.f32.smoothstep(0.05, 0.62, rim_at)) * (1.0 - dry)
+    let c = base.tint(v3(0.24, 0.13, 0.15).mix(v3(1.05, 1.05, 1.05), lit)).mul(1.0 - 0.32 * hollow)
+    c = c.add(v3(1.0, 0.30, 0.25).mix(v3(1.0, 0.62, 0.52), dry).mul(std.f32.pow(rim, 2.4) * 0.50))
+    c = c.add(studio(r, 0.0).mul((0.12 + 0.45 * rim * rim * rim) * (1.0 - 0.75 * dry)))
+    let glint = std.f32.pow(std.f32.max(0.0, r.dot(light)), 90.0) * 0.60 * (1.0 - 0.8 * dry)
+    c.add(v3(glint, glint * 0.95, glint * 0.92))
+}
+
+pub fn draw_cells(mut f: Frame, pool: Pool, cells: [Cell], l: Lens, mood: f32) needs { std.tasks.Tasks } {
+    let order: Vec<u64> = [i for i in 0..cells.len()]
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => if cells[a].at.z < cells[b].at.z { .Less } else { .Greater } })
+    for i in order { draw_cell(mut f, pool, cells[i], l, mood) }
+}
+
+fn draw_cell(mut f: Frame, pool: Pool, cell: Cell, l: Lens, mood: f32) needs { std.tasks.Tasks } {
+    let (cx, cy) = l.place(cell.at)
+    let rad = cell.size * l.unit
+    let x0 = pixel_lo(cx - rad * 1.08 - 2.0, f.w)
+    let x1 = pixel_hi(cx + rad * 1.08 + 2.0, f.w)
+    let y0 = pixel_lo(cy - rad * 1.08 - 2.0, f.h)
+    let y1 = pixel_hi(cy + rad * 1.08 + 2.0, f.h)
+    if x1 <= x0 || y1 <= y0 { return () }
+    // Every pixel is made of `fine` by `fine` smaller ones, so that no edge is jagged.
+    let fine: u64 = if rad > 260.0 { 2 } else { 3 }
+    let k = fine.to_f32()
+    let tw = (x1 - x0) * fine
+    let th = (y1 - y0) * fine
+    let around: u64 = if rad > 200.0 { 288 } else { 144 }
+    let down: u64 = if rad > 200.0 { 180 } else { 90 }
+
+    let z = cell.facing.unit()
+    let x = v3(0.0, 1.0, 0.0).cross(z).unit()
+    let y = z.cross(x)
+    let ca = std.f32.cos(cell.turn)
+    let sa = std.f32.sin(cell.turn)
+    let pose = Pose { x: x.mul(ca).add(y.mul(sa)), y: y.mul(ca).add(x.mul(-sa)), z }
+    let dots = Vec.with_capacity<Dot>((around + 1) * (down + 1))
+    let e: f32 = 0.004
+    for j in 0..=down {
+        let v = std.f32.clamp(j.to_f32() / down.to_f32(), 0.001, 0.999)
+        for i in 0..=around {
+            let u = i.to_f32() / around.to_f32()
+            let p = shape(u, v, cell.dry)
+            let dv = shape(u, v + e, cell.dry).add(shape(u, v - e, cell.dry).mul(-1.0))
+            let du = shape(u + e, v, cell.dry).add(shape(u - e, v, cell.dry).mul(-1.0))
+            let q = pose.turned(p)
+            dots.push(Dot {
+                x: (cx + q.x * rad - x0.to_f32()) * k, y: (cy - q.y * rad - y0.to_f32()) * k, z: q.z
+                n: pose.turned(dv.cross(du).unit()), rim: std.f32.hypot(p.x, p.y)
+            })
+        }
+    }
+    let depth = Vec.filled<f32>(tw * th, -9.0)
+    let face = Vec.filled<Dot>(tw * th, Dot { x: 0.0, y: 0.0, z: -9.0, n: v3(0.0, 0.0, 1.0), rim: 0.0 })
+    for j in 0..down {
+        for i in 0..around {
+            let q = j * (around + 1) + i
+            triangle(mut face, mut depth, tw, th, dots[q], dots[q + 1], dots[q + around + 1])
+            triangle(mut face, mut depth, tw, th, dots[q + 1], dots[q + around + 2], dots[q + around + 1])
+        }
+    }
+    let spots: [Dot] = face
+    let w = f.w
+    std.tasks.par_for_chunks_mut(mut f.px.items.slice_mut(y0 * w, y1 * w), w, { row, mut line =>
+        for px in x0..x1 {
+            let sum = v3(0.0, 0.0, 0.0)
+            let cover: f32 = 0.0
+            for m in 0..fine * fine {
+                let s = spots[(row * fine + m / fine) * tw + (px - x0) * fine + m % fine]
+                if s.z < -8.0 { continue }
+                let skin = pool.at(px.to_f32() + 0.5, (y0 + row).to_f32() + 0.5)
+                // What lies under the blood is seen through it.
+                let under = std.f32.smoothstep(0.5, 0.8, skin.crowd) * std.f32.max(0.0, skin.height - cell.at.z - s.z * cell.size - 0.34)
+                let a = lerp(std.f32.exp(-under * 6.0), 1.0, cell.dry)
+                sum = sum.add(skin_of(s.n.unit(), cell.dry, s.rim).mul(a))
+                cover += a
+            }
+            if cover > 0.0 {
+                let all = (fine * fine).to_f32()
+                line[px] = line[px].mul(1.0 - cover / all).add(sum.mul(lerp(0.25, 1.0, mood) / all))
+            }
+        }
+    })
+}
+
+fn triangle(mut face: [Dot], mut depth: [f32], w: u64, h: u64, a: Dot, b: Dot, c: Dot) {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if std.f32.abs(area) < 0.000001 { return () }
+    if a.n.z < -0.3 && b.n.z < -0.3 && c.n.z < -0.3 { return () }
+    let top = std.f32.min(a.y, std.f32.min(b.y, c.y))
+    let end = std.f32.max(a.y, std.f32.max(b.y, c.y))
+    let left = std.f32.min(a.x, std.f32.min(b.x, c.x))
+    let right = std.f32.max(a.x, std.f32.max(b.x, c.x))
+    for y in pixel_lo(top - 0.5, h)..pixel_hi(end + 0.5, h) {
+        for x in pixel_lo(left - 0.5, w)..pixel_hi(right + 0.5, w) {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let v = ((px - a.x) * (c.y - a.y) - (py - a.y) * (c.x - a.x)) / area
+            let u = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
+            if v < -0.0001 || u < -0.0001 || u + v > 1.0001 { continue }
+            let z = a.z + (b.z - a.z) * v + (c.z - a.z) * u
+            let i = y * w + x
+            if z <= depth[i] { continue }
+            depth[i] = z
+            let t = 1.0 - u - v
+            face[i] = Dot { x: 0.0, y: 0.0, z, n: a.n.mul(t).add(b.n.mul(v)).add(c.n.mul(u)), rim: a.rim * t + b.rim * v + c.rim * u }
+        }
+    }
+}

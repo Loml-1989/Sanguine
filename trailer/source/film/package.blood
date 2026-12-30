@@ -1,0 +1,6 @@
+/// The Sanguine trailer. Every picture and every sound is made by this program.
+Package {
+    name: "film"
+    entry: "film.main"
+    deps: [Dep { name: "text.font" }, Dep { name: "pulse" }]
+}

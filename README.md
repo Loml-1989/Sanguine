@@ -2,7 +2,9 @@
 
 An uptime monitor for your homelab and for services on the internet, written in [Blood](https://github.com/anomalyco/blood). It is one program with one settings file and one small history file: no database, no account, no telemetry.
 
-**[Try the demo](https://loml-1989.github.io/Sanguine/)**, which shows the real dashboard with made-up services.
+<a href="https://loml-1989.github.io/Sanguine/trailer.html"><picture><source media="(prefers-reduced-motion: reduce)" srcset="docs/trailer.jpg"><img src="docs/trailer.webp" width="960" alt="Scenes from the trailer: a glossy drop of blood with a red cell for every service; one cell dries out and the words &quot;NAS is down&quot; appear; the drop splashes and the cell recovers"></picture></a>
+
+**[Watch the trailer](https://loml-1989.github.io/Sanguine/trailer.html)** (37 seconds, with sound), which is [made in Blood too](trailer/source), or **[try the demo](https://loml-1989.github.io/Sanguine/)**, which shows the real dashboard with made-up services.
 
 ![The dashboard: a glossy drop of blood with eight red cells afloat on it, one of them pale and spiky, beside the words "NAS is down"](docs/dashboard.png)
 
@@ -156,6 +158,7 @@ tools/embed.sh                 # after either, or changing web/: copies web/ int
 | `scene/pulse.blood` | How the drop moves: 900 particles that crowd, cling, splash and clot. It has no access to files, network or clock |
 | `web/scene.js` | Draws the drop with WebGL and passes on your finger |
 | `demo/` | Builds the demo: the files of `web/` with a stand-in for the program. Every push to `main` publishes it |
+| `trailer/` | The trailer, and the Blood program that draws it and plays its music |
 | `web/` | The rest of the dashboard, in plain JavaScript without libraries |
 
 To release, set the version in `package.blood` and `src/main.blood`, describe it in `CHANGELOG.md`, save a draft release for a tag such as `v0.2.0` on GitHub with the notes, then push that tag. GitHub Actions builds the archives and the container image and publishes the draft.

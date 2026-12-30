@@ -1,0 +1,19 @@
+/// Plain Blood entry points onto the dashboard simulation. The `@export` functions in
+/// pulse.blood are for WebAssembly; these call the same private helpers.
+namespace pulse
+
+pub fn sim_start(mut w: [f32]) { start(mut w) }
+
+pub fn sim_bounds(mut w: [f32], left: f32, right: f32, bottom: f32, top: f32) {
+    bounds(mut w, left, right, bottom, top)
+}
+
+pub fn sim_cells(mut w: [f32], count: u32) { cells(mut w, count) }
+
+pub fn sim_health(mut w: [f32], cell: u32, state: f32) { health(mut w, cell, state) }
+
+pub fn sim_step(mut w: [f32], mut g: [u32]) { step(mut w, mut g) }
+
+pub fn sim_finger(mut w: [f32], mode: f32, x: f32, y: f32, vx: f32, vy: f32) { finger(mut w, mode, x, y, vx, vy) }
+
+pub fn sim_splash(mut w: [f32], x: f32, y: f32, force: f32) { splash(mut w, x, y, force) }

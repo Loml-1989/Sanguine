@@ -10,6 +10,8 @@ on:
       - "web/**"
       - "src/main.blood"
       - "tools/**"
+      - "trailer/sanguine-trailer.mp4"
+      - "docs/trailer.jpg"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 

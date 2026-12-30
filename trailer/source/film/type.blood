@@ -1,0 +1,157 @@
+/// Anti-aliased proportional type from a TrueType face.
+namespace film
+
+pub struct FaceBytes { pub bytes: Vec<u8> }
+
+pub struct Plate {
+    area: Vec<f32>
+    w: u64
+    h: u64
+    scale: f32
+    x: f32
+    base: f32
+    at: (f32, f32)
+    start: (f32, f32)
+}
+
+fn Plate.edge(mut p: Plate, to: (f32, f32)) {
+    let (ax, ay) = p.at
+    let (bx, by) = to
+    p.at = to
+    if ay == by { return () }
+    let (dir, x0, y0, x1, y1) = if ay < by { (1.0f32, ax, ay, bx, by) } else { (-1.0f32, bx, by, ax, ay) }
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = if y0 < 0.0 { x0 - y0 * slope } else { x0 }
+    for y in pixel_lo(y0, p.h)..pixel_hi(y1, p.h) {
+        let row = y * p.w
+        let fy = y.to_f32()
+        let dy = std.f32.min(fy + 1.0, y1) - std.f32.max(fy, y0)
+        let xn = x + slope * dy
+        let d = dy * dir
+        let lo = std.f32.min(x, xn)
+        let hi = std.f32.max(x, xn)
+        let lof = std.f32.floor(lo)
+        let li = pixel_lo(lof, p.w - 3)
+        let hic = std.f32.ceil(hi)
+        let hi_i = pixel_lo(hic, p.w - 2)
+        if hi_i <= li + 1 {
+            let m = 0.5 * (x + xn) - lof
+            p.area[row + li] += d - d * m
+            p.area[row + li + 1] += d * m
+        } else {
+            let s = 1.0 / (hi - lo)
+            let f0 = lo - lof
+            let a0 = 0.5 * s * (1.0 - f0) * (1.0 - f0)
+            let f1 = hi - hic + 1.0
+            let am = 0.5 * s * f1 * f1
+            p.area[row + li] += d * a0
+            if hi_i == li + 2 {
+                p.area[row + li + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - f0)
+                p.area[row + li + 1] += d * (a1 - a0)
+                for k in li + 2..hi_i - 1 { p.area[row + k] += d * s }
+                let a2 = a1 + (hi_i - li - 3).to_f32() * s
+                p.area[row + hi_i - 1] += d * (1.0 - a2 - am)
+            }
+            p.area[row + hi_i] += d * am
+        }
+        x = xn
+    }
+}
+
+fn Plate.map(p: Plate, x: f32, y: f32) -> (f32, f32) { (p.x + x * p.scale, p.base - y * p.scale) }
+
+impl text.font.OutlineSink for Plate {
+    fn move_to(mut p: Plate, x: f32, y: f32) {
+        p.at = p.map(x, y)
+        p.start = p.at
+    }
+    fn line_to(mut p: Plate, x: f32, y: f32) {
+        let to = p.map(x, y)
+        p.edge(to)
+    }
+    fn quad_to(mut p: Plate, cx: f32, cy: f32, x: f32, y: f32) {
+        let (ax, ay) = p.at
+        let (qx, qy) = p.map(cx, cy)
+        let (bx, by) = p.map(x, y)
+        for i in 1u32..9 {
+            let t = i.to_f32() / 8.0
+            let u = 1.0 - t
+            p.edge((u * u * ax + 2.0 * u * t * qx + t * t * bx, u * u * ay + 2.0 * u * t * qy + t * t * by))
+        }
+    }
+    fn cubic_to(mut p: Plate, _c1x: f32, _c1y: f32, _c2x: f32, _c2y: f32, x: f32, y: f32) {
+        let to = p.map(x, y)
+        p.edge(to)
+    }
+    fn close(mut p: Plate) {
+        let to = p.start
+        p.edge(to)
+    }
+}
+
+pub fn FaceBytes.width(f: FaceBytes, s: str, size: f32) -> f32 fails { text.font.Error } {
+    let face = text.font.Face.from_bytes(f.bytes)?
+    let upm = face.metrics().units_per_em.to_f32()
+    let scale = size / upm
+    let w: f32 = 0.0
+    let prev: Option<text.font.GlyphId> = .None
+    for ch in s.chars() {
+        if face.glyph_id(ch) is .Some(g) {
+            if prev is .Some(p) { w += face.kern_advance(p, g).to_f32() * scale }
+            w += face.advance_width(g).to_f32() * scale
+            prev = .Some(g)
+        } else {
+            w += size * 0.5
+            prev = .None
+        }
+    }
+    w
+}
+
+/// Sets `s` with its baseline at `y`, both in layout units. `rise` lifts it out of a slit: at 0 it is
+/// still hidden below its line, at 1 it stands on it.
+pub fn Frame.text(mut c: Frame, f: FaceBytes, s: str, x: f32, y: f32, size: f32, col: V3, a: f32, rise: f32) fails { text.font.Error } {
+    if a <= 0.0 || rise <= 0.0 || s.is_empty() { return () }
+    let big = size * c.s
+    let left = std.f32.floor(x * c.s) - 4.0
+    let base = (y + (1.0 - rise) * size * 1.05) * c.s
+    let floor = (y + size * 0.27) * c.s
+    let top = std.f32.floor(base - big * 1.15)
+    let face = text.font.Face.from_bytes(f.bytes)?
+    let scale = big / face.metrics().units_per_em.to_f32()
+    let w = (f.width(s, big)? + 16.0).to_u64()
+    let h = (big * 1.70).to_u64() + 4
+    let plate = Plate {
+        area: Vec.filled(w * h, 0.0), w, h, scale, x: x * c.s - left, base: base - top,
+        at: (0.0, 0.0), start: (0.0, 0.0)
+    }
+    let scratch = text.font.Scratch.new()
+    let prev: Option<text.font.GlyphId> = .None
+    for ch in s.chars() {
+        if face.glyph_id(ch) is .Some(g) {
+            if prev is .Some(p) { plate.x += face.kern_advance(p, g).to_f32() * scale }
+            if ch != 32 { face.outline_into(g, mut scratch, mut plate)? }
+            plate.x += face.advance_width(g).to_f32() * scale
+            prev = .Some(g)
+        }
+    }
+    for py in 0..h {
+        let ty = top + py.to_f32()
+        if ty < 0.0 || ty >= c.h.to_f32() { continue }
+        let shown = if rise < 1.0 { clamp01((floor - ty) / (big * 0.04)) } else { 1.0 }
+        let sum: f32 = 0.0
+        for px in 0..w {
+            sum += plate.area[py * w + px]
+            let k = std.f32.min(std.f32.abs(sum), 1.0)
+            let tx = left + px.to_f32()
+            if k > 0.004 && tx >= 0.0 { c.blend(tx.to_u64(), ty.to_u64(), col, k * a * shown) }
+        }
+    }
+}
+
+pub fn Frame.text_mid(mut c: Frame, f: FaceBytes, s: str, x: f32, y: f32, size: f32, col: V3, a: f32, rise: f32) fails { text.font.Error } {
+    let w = f.width(s, size)?
+    c.text(f, s, x - w * 0.5, y, size, col, a, rise)?
+}

@@ -18,7 +18,7 @@ POLICY = (
 )
 BANNER = (
     '<p class="demo">A demo with made-up services: nothing is really checked. '
-    '<a href="https://github.com/Loml-1989/Sanguine">Get Sanguine</a></p>'
+    '<a href="trailer.html">Watch the trailer</a> or <a href="https://github.com/Loml-1989/Sanguine">get Sanguine</a>.</p>'
 )
 
 
@@ -71,6 +71,14 @@ def main():
     put("demo.js", adapt(read(demo / "demo.js"), "demo.js", [("@VERSION@", version.group(1))]))
     for name in ("pulse.js", "icon.svg", "OFL.txt"):
         shutil.copyfile(web / name, out / name)
+    # The trailer's page borrows the typeface, which is the first rule of the dashboard's styles.
+    face = re.search(r"/\*[^*]*\*/\s*@font-face \{[^}]*\}", read(web / "style.css"))
+    if not face:
+        sys.exit("demo: web/style.css no longer starts with its typeface")
+    put("trailer.html", read(demo / "trailer.html"))
+    put("trailer.css", face.group(0) + read(demo / "trailer.css"))
+    shutil.copyfile(ROOT / "docs" / "trailer.jpg", out / "trailer.jpg")
+    shutil.copyfile(ROOT / "trailer" / "sanguine-trailer.mp4", out / "trailer.mp4")
     if wasm:
         shutil.copyfile(wasm, out / "pulse.wasm")
 

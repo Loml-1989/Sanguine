@@ -1,0 +1,356 @@
+/// The score, played by arithmetic: 96 beats a minute, a heart on every other beat.
+namespace film
+
+const RATE: f32 = 48000.0
+const BEAT: f32 = 0.625
+
+struct Tape { l: Vec<f32>, r: Vec<f32>, wet: Vec<f32> }
+
+@inline
+fn Tape.put(mut t: Tape, i: u64, x: f32, pan: f32, room: f32) {
+    if i < t.l.len() {
+        t.l[i] += x * (1.0 - std.f32.max(pan, 0.0))
+        t.r[i] += x * (1.0 + std.f32.min(pan, 0.0))
+        t.wet[i] += x * room
+    }
+}
+
+/// White noise: sample `n` scrambled until nothing of its order is left.
+fn hiss(n: u64) -> f32 {
+    let whole: u64 = 4294967296
+    let a = (n + 1) * 2654435761 % whole
+    a = (a ^ (a >> 15)) * 2246822519 % whole
+    a = (a ^ (a >> 13)) * 3266489917 % whole
+    (a ^ (a >> 16)).to_f32() / 2147483648.0 - 1.0
+}
+
+fn pitch(note: f32) -> f32 { 440.0 * std.f32.exp2((note - 69.0) / 12.0) }
+
+fn wave(phase: f32) -> f32 { std.f32.sin(std.f32.fract(phase) * std.f32.TAU) }
+
+/// A soft-edged saw: the first `n` overtones.
+fn saw(phase: f32, n: u32) -> f32 {
+    let sum: f32 = 0.0
+    for k in 1..=n { sum += wave(phase * k.to_f32()) / k.to_f32() }
+    sum * 0.6
+}
+
+fn span(at: f32, dur: f32) -> (u64, u64) { ((at * RATE).to_u64(), (dur * RATE).to_u64()) }
+
+/// A deep thump whose tone falls, as from a chest.
+fn Tape.thump(mut t: Tape, at: f32, low: f32, vol: f32, decay: f32) {
+    let (start, n) = span(at, decay * 6.0)
+    let phase: f32 = 0.0
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        phase += (low + low * 1.9 * std.f32.exp(-s * 34.0)) / RATE
+        let env = clamp01(s / 0.002) * std.f32.exp(-s / decay)
+        let knock = hiss(start + i) * std.f32.exp(-s * 260.0) * 0.16
+        t.put(start + i, (std.f32.tanh(wave(phase) * 1.7) * env + knock) * vol, 0.0, 0.10)
+    }
+}
+
+fn Tape.heart(mut t: Tape, at: f32, vol: f32) {
+    t.thump(at, 47.0, vol, 0.11)
+    t.thump(at + 0.30, 40.0, vol * 0.62, 0.10)
+}
+
+/// Held strings, three slightly different ones to a note.
+fn Tape.strings(mut t: Tape, at: f32, dur: f32, note: f32, vol: f32, bright: u32) {
+    let f = pitch(note)
+    let (start, n) = span(at, dur)
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        let env = clamp01(s / 0.35) * clamp01((dur - s) / 0.35)
+        // They duck under the heart.
+        let q = std.f32.fract((at + s) / 1.25) * 1.25
+        let duck = 1.0 - 0.45 * std.f32.exp(-q * 7.0)
+        let a = saw(f * 0.997 * s, bright)
+        let b = saw(f * 1.003 * s + 0.3, bright)
+        let c = saw(f * s + 0.6, bright)
+        t.put(start + i, (a + c * 0.6) * env * duck * vol, -0.55, 0.45)
+        t.put(start + i, (b + c * 0.6) * env * duck * vol, 0.55, 0.45)
+    }
+}
+
+/// A plucked note, bright at first.
+fn Tape.pluck(mut t: Tape, at: f32, note: f32, vol: f32, pan: f32) {
+    let f = pitch(note)
+    let (start, n) = span(at, 0.9)
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        let x = wave(f * s) * std.f32.exp(-s * 5.5) + 0.5 * wave(f * 2.0 * s) * std.f32.exp(-s * 10.0) + 0.28 * wave(f * 3.0 * s) * std.f32.exp(-s * 17.0) + 0.14 * wave(f * 5.0 * s) * std.f32.exp(-s * 26.0)
+        t.put(start + i, x * clamp01(s / 0.002) * vol, pan, 0.55)
+    }
+}
+
+fn Tape.bell(mut t: Tape, at: f32, note: f32, vol: f32) {
+    let f = pitch(note)
+    let (start, n) = span(at, 2.6)
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        let x = wave(f * s) * std.f32.exp(-s * 2.2) + 0.45 * wave(f * 2.756 * s) * std.f32.exp(-s * 5.0) + 0.2 * wave(f * 5.404 * s) * std.f32.exp(-s * 11.0)
+        t.put(start + i, x * clamp01(s / 0.001) * vol, 0.0, 0.8)
+    }
+}
+
+fn Tape.bass(mut t: Tape, at: f32, dur: f32, note: f32, vol: f32) {
+    let f = pitch(note)
+    let (start, n) = span(at, dur)
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        let env = clamp01(s / 0.006) * clamp01((dur - s) / 0.04) * (0.55 + 0.45 * std.f32.exp(-s * 6.0))
+        t.put(start + i, std.f32.tanh((wave(f * s) + 0.35 * saw(f * s, 6)) * 1.3) * env * vol, 0.0, 0.03)
+    }
+}
+
+/// Noise through a filter that slides from `from` to `to` (0 to 1), louder as `shape` bends.
+fn Tape.air(mut t: Tape, at: f32, dur: f32, from: f32, to: f32, vol: f32, grow: bool, room: f32) {
+    let (start, n) = span(at, dur)
+    let low: f32 = 0.0
+    let lower: f32 = 0.0
+    for i in 0..n {
+        let u = i.to_f32() / n.to_f32()
+        let k = lerp(from, to, u)
+        low += (hiss(start + i) - low) * k
+        lower += (low - lower) * k * 0.25
+        let env = if grow { u * u * clamp01((1.0 - u) * 60.0) } else { clamp01(u * 120.0) * (1.0 - u) * (1.0 - u) * (1.0 - u) }
+        t.put(start + i, (low - lower) * env * vol, 0.35 * wave(u * 0.9), room)
+    }
+}
+
+fn Tape.clap(mut t: Tape, at: f32, vol: f32) {
+    for d in [0.0f32, 0.011, 0.023] { t.air(at + d, 0.05, 0.5, 0.4, vol * 0.7, false, 0.3) }
+    t.air(at + 0.030, 0.22, 0.55, 0.35, vol, false, 0.5)
+}
+
+/// Blood hitting blood: a slap, a rush, and bubbles that fall back.
+fn Tape.splash(mut t: Tape, at: f32) {
+    t.air(at, 0.5, 0.75, 0.25, 1.5, false, 0.5)
+    t.air(at + 0.05, 2.2, 0.35, 0.10, 0.9, false, 0.7)
+    for i in 0..26u32 {
+        let n = i.to_f32()
+        let on = at + 0.25 + 2.6 * hash2(n * 0.31, 0.2)
+        let f = 380.0 + 900.0 * hash2(n * 0.17, 0.7)
+        let (start, len) = span(on, 0.09)
+        let phase: f32 = 0.0
+        for k in 0..len {
+            let s = k.to_f32() / RATE
+            phase += f * (1.0 + s * 9.0) / RATE
+            t.put(start + k, wave(phase) * std.f32.exp(-s * 42.0) * clamp01(s / 0.002) * 0.13 * hash2(n * 0.7, 0.4), hash2(n * 0.9, 0.3) * 1.4 - 0.7, 0.6)
+        }
+    }
+}
+
+/// A phone's motor on wood.
+fn Tape.buzz(mut t: Tape, at: f32, dur: f32) {
+    let (start, n) = span(at, dur)
+    for i in 0..n {
+        let s = i.to_f32() / RATE
+        let env = clamp01(s / 0.015) * clamp01((dur - s) / 0.03)
+        let x = std.f32.tanh(wave(s * 158.0) * 2.5) * 0.5 + 0.35 * wave(s * 316.0) + 0.18 * hiss(start + i) * (0.5 + 0.5 * wave(s * 158.0))
+        t.put(start + i, x * env * 0.30, 0.25, 0.22)
+    }
+}
+
+/// D minor, B flat, F and C: what every hopeful song is made of.
+const CHORDS: [[f32; 4]; 4] = [[50.0, 57.0, 62.0, 65.0], [46.0, 58.0, 62.0, 65.0], [53.0, 57.0, 60.0, 65.0], [48.0, 55.0, 60.0, 64.0]]
+
+fn Tape.arp(mut t: Tape, from: f32, to: f32, vol: f32, up: f32) {
+    let step: u64 = 0
+    let at = from
+    while at < to - 0.01 {
+        let chord = CHORDS[(at / 2.5 + 0.01).to_u64() % 4]
+        let order: [u64; 8] = [1, 2, 3, 2, 1, 3, 2, 3]
+        let octave: f32 = if step % 4 == 3 { 12.0 } else { 0.0 }
+        t.pluck(at, chord[order[step % 8]] + 12.0 + octave + up, vol * (if step % 2 == 0 { 1.0 } else { 0.7 }), if step % 2 == 0 { -0.4 } else { 0.4 })
+        at += BEAT / 2.0
+        step += 1
+    }
+}
+
+fn play() -> Tape {
+    let n = (LENGTH * RATE).to_u64()
+    let t = Tape { l: Vec.filled(n, 0.0), r: Vec.filled(n, 0.0), wet: Vec.filled(n, 0.0) }
+
+    // Alive.
+    for i in 0..8u32 { t.heart(i.to_f32() * 1.25, if i == 0 { 0.55 } else { 0.62 }) }
+    t.air(0.0, 2.5, 0.010, 0.05, 2.2, true, 0.5)
+    t.strings(0.4, 2.3, 38.0, 0.050, 6)
+    t.strings(2.5, 2.7, 50.0, 0.030, 8)
+    t.strings(2.5, 2.7, 57.0, 0.026, 8)
+    t.strings(5.0, 2.7, 46.0, 0.034, 8)
+    t.strings(5.0, 2.7, 58.0, 0.026, 8)
+    t.strings(7.5, 2.5, 53.0, 0.034, 10)
+    t.strings(7.5, 2.5, 60.0, 0.028, 10)
+    t.strings(7.5, 2.5, 69.0, 0.018, 10)
+    t.arp(2.5, 10.0, 0.115, 0.0)
+    for i in 0..12u32 { t.bass(2.5 + i.to_f32() * 0.625, 0.5, [38.0f32, 34.0, 41.0][(i / 4).to_u64()], 0.095) }
+    // One note for every name that appears.
+    let tune: [f32; 8] = [74.0, 77.0, 81.0, 86.0, 82.0, 77.0, 81.0, 89.0]
+    for i in 0..8u64 { t.bell(3.4375 + i.to_f32() * 0.3125, tune[i], 0.085) }
+    t.air(7.2, 0.55, 0.10, 0.5, 0.35, true, 0.3)
+
+    // The beat that doesn't come. Everything stops; something dries and cracks.
+    t.air(10.0, 0.30, 0.4, 0.05, 0.5, false, 0.9)
+    t.strings(10.0, 2.6, 38.0, 0.022, 5)
+    t.strings(10.4, 2.2, 75.0, 0.010, 4)
+    t.strings(10.4, 2.2, 74.0, 0.010, 4)
+    for i in 0..46u32 {
+        let k = i.to_f32()
+        let on = 10.35 + 2.0 * std.f32.sqrt(hash2(k * 0.23, 0.6))
+        t.air(on, 0.012 + 0.02 * hash2(k * 0.4, 0.1), 0.95, 0.6, 0.30 + 0.55 * hash2(k * 0.61, 0.9), false, 0.35)
+    }
+    t.air(11.7, 0.8, 0.02, 0.5, 0.9, true, 0.4)
+
+    // It is down.
+    t.thump(12.5, 33.0, 0.85, 0.42)
+    t.air(12.5, 1.4, 0.6, 0.02, 0.9, false, 0.8)
+    t.strings(12.5, 2.6, 38.0, 0.050, 14)
+    t.strings(12.5, 2.6, 51.0, 0.030, 14)
+    t.strings(12.5, 2.6, 56.0, 0.022, 10)
+    for i in 0..4u32 { t.pluck(12.5 + i.to_f32() * 0.625, 86.0, 0.055, 0.0) }
+
+    // The phone.
+    t.heart(15.0, 0.55)
+    t.strings(15.0, 2.6, 38.0, 0.016, 5)
+    t.buzz(15.625, 0.235)
+    t.buzz(15.98, 0.26)
+    t.bell(15.625, 86.0, 0.10)
+    t.bell(15.78, 91.0, 0.08)
+    t.heart(16.25, 0.45)
+
+    // Hope.
+    t.strings(17.5, 2.45, 45.0, 0.040, 10)
+    t.strings(17.5, 2.45, 57.0, 0.022, 10)
+    for i in 0..8u32 { t.pluck(17.5 + i.to_f32() * 0.3125, 69.0, 0.020 + 0.006 * i.to_f32(), if i % 2 == 0 { -0.5 } else { 0.5 }) }
+    t.heart(18.75, 0.60)
+    t.air(18.1, 1.86, 0.01, 0.75, 1.1, true, 0.4)
+
+    // Back.
+    t.thump(20.0, 38.0, 0.95, 0.34)
+    t.splash(20.0)
+    t.arp(20.0, 32.5, 0.125, 0.0)
+    for i in 0..10u32 { t.heart(20.0 + i.to_f32() * 1.25, 0.62) }
+    for bar in 0..5u64 {
+        let at = 20.0 + bar.to_f32() * 2.5
+        let c = CHORDS[bar % 4]
+        let long: f32 = 2.6
+        for v in 1..4u64 { t.strings(at, long, c[v] + 12.0, 0.030, 12) }
+        t.strings(at, long, c[3] + 12.0, 0.016, 10)
+        let root = if c[0] > 47.0 { c[0] - 12.0 } else { c[0] }
+        for i in 0..8u32 { t.bass(at + i.to_f32() * 0.3125, 0.26, if i % 8 == 7 { root + 12.0 } else { root }, 0.115) }
+    }
+    for i in 0..20u32 {
+        let at = 20.0 + i.to_f32() * 0.625
+        if i % 2 == 1 { t.clap(at, if i < 8 { 0.35 } else { 0.55 }) }
+        t.air(at + 0.3125, 0.07, 0.98, 0.95, 0.26, false, 0.1)
+        if i >= 8 {
+            t.air(at + 0.15625, 0.035, 0.98, 0.95, 0.14, false, 0.05)
+            t.air(at + 0.46875, 0.035, 0.98, 0.95, 0.14, false, 0.05)
+        }
+    }
+    let song: [f32; 6] = [74.0, 77.0, 81.0, 84.0, 82.0, 79.0]
+    for i in 0..6u64 { t.bell(25.0 + i.to_f32() * 1.25, song[i], 0.12) }
+    t.air(24.3, 0.68, 0.05, 0.8, 0.7, true, 0.3)
+    t.air(31.5, 0.98, 0.05, 0.8, 0.7, true, 0.3)
+
+    // Home. The drop lands on the second beat.
+    t.thump(33.125, 40.0, 0.80, 0.32)
+    t.air(33.125, 0.9, 0.5, 0.06, 0.6, false, 0.9)
+    for v in [38.0f32, 50.0, 57.0, 62.0, 66.0, 69.0] { t.strings(33.125, 4.0, v, 0.030, 12) }
+    t.bell(33.125, 74.0, 0.12)
+    t.bell(33.75, 81.0, 0.10)
+    t.bell(34.375, 86.0, 0.10)
+    t.heart(35.0, 0.85)
+    t.heart(36.25, 0.60)
+    t
+}
+
+/// A hall: eight echoes that feed each other.
+fn hall(dry: [f32], spread: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(dry.len(), 0.0)
+    for len in [2473u64, 2767, 3217, 3557, 3907, 4127, 4549, 4909] {
+        let line = Vec.filled<f32>(len + spread, 0.0)
+        let at: u64 = 0
+        let dull: f32 = 0.0
+        let back = std.f32.exp2(-10.0 * (len + spread).to_f32() / RATE / 2.4)
+        for i in 0..dry.len() {
+            let x = line[at]
+            dull += (x - dull) * 0.42
+            line[at] = dry[i] + dull * back
+            out[i] += x * 0.125
+            at += 1
+            if at == line.len() { at = 0 }
+        }
+    }
+    // Smear the echoes, or they rattle.
+    for len in [241u64, 547, 83] {
+        let line = Vec.filled<f32>(len + spread / 7, 0.0)
+        let at: u64 = 0
+        for i in 0..out.len() {
+            let held = line[at]
+            let x = out[i] + held * 0.6
+            line[at] = x
+            out[i] = held - x * 0.6
+            at += 1
+            if at == line.len() { at = 0 }
+        }
+    }
+    out
+}
+
+/// The film's sound as a WAV file.
+pub fn wav(loud: f32) -> std.bytes.Bytes {
+    let t = play()
+    let a = hall(t.wet, 0)
+    let b = hall(t.wet, 37)
+    let n = t.l.len()
+    // The loudest moments bow instead of breaking: every block of 5 ms knows how far
+    // it and its neighbours have to be turned down, and the level glides between blocks.
+    let block: u64 = 240
+    let ceiling: f32 = 0.74
+    let room = Vec.filled<f32>(n / block + 3, 1.0)
+    for i in 0..n {
+        let peak = std.f32.max(std.f32.abs(t.l[i] + a[i] * 0.8), std.f32.abs(t.r[i] + b[i] * 0.8)) * loud
+        if peak > ceiling { room[i / block] = std.f32.min(room[i / block], ceiling / peak) }
+    }
+    let gains = Vec.filled<f32>(room.len(), 1.0)
+    let held: f32 = 1.0
+    for k in 0..room.len() {
+        let low = room[k]
+        if k > 0 { low = std.f32.min(low, room[k - 1]) }
+        if k + 1 < room.len() { low = std.f32.min(low, room[k + 1]) }
+        held = std.f32.min(low, held + (1.0 - held) * 0.03)
+        gains[k] = held
+    }
+    let out = std.bytes.Bytes.with_capacity(n * 4 + 44)
+    let size = (n * 4).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(192000)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for i in 0..n {
+        let k = i / block
+        let level = lerp(gains[k], gains[k + 1], (i % block).to_f32() / block.to_f32())
+        let fade = clamp01((n - i).to_f32() / RATE / 0.9)
+        // A little of each neighbour takes the edge off the very top.
+        let p = if i > 0 { i - 1 } else { 0 }
+        let q = std.num.min(i + 1, n - 1)
+        let left = (t.l[i] + a[i] * 0.8) * 0.68 + (t.l[p] + a[p] * 0.8 + t.l[q] + a[q] * 0.8) * 0.16
+        let right = (t.r[i] + b[i] * 0.8) * 0.68 + (t.r[p] + b[p] * 0.8 + t.r[q] + b[q] * 0.8) * 0.16
+        for x in [left, right] {
+            let y = x * loud * level * fade
+            out.push_u16_le(((y * 32767.0 + 65536.5).to_u32() % 65536).to_u16())
+        }
+    }
+    out
+}

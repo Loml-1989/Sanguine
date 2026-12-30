@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Trailer, drawn and scored by a Blood program in `trailer/source`, with its own page beside the demo.
+
 ## [0.2.0]
 
 ### Added

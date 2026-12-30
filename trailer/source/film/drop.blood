@@ -1,0 +1,135 @@
+/// Runs the dashboard's own simulation along the film: its heart keeps the film's time, skips when a
+/// service dies, and time itself can slow down.
+namespace film
+
+pub const NAS: u64 = 3
+const TICK: f32 = 0.016666
+
+/// A cell as it is drawn.
+@derive(Copy)
+pub struct Cell {
+    pub at: V3
+    pub size: f32
+    /// 0 alive, 1 drained and spiky.
+    pub dry: f32
+    pub turn: f32
+    pub facing: V3
+}
+
+pub struct Drop {
+    now: Vec<f32>
+    old: Vec<f32>
+    grid: Vec<u32>
+    /// How far the picture is between `old` and `now`.
+    part: f32
+    dry: [f32; 8]
+    turn: [f32; 8]
+    clock: f32
+    /// Where the camera believes the NAS to be, without its trembling.
+    pub nas: V3
+    down: bool
+    up: bool
+    poked: u64
+}
+
+pub fn Drop.new() -> Drop {
+    let now: Vec<f32> = Vec.filled(pulse.TOTAL, 0.0)
+    let grid: Vec<u32> = Vec.filled(pulse.SCRATCH, 0)
+    pulse.sim_start(mut now)
+    pulse.sim_bounds(mut now, -3.1, 3.1, -2.0, 2.0)
+    pulse.sim_cells(mut now, 8)
+    now[pulse.NEXT_JET] = 100000.0
+    for _ in 0..240 { pulse.sim_step(mut now, mut grid) }
+    let c = pulse.CELLS_AT + NAS * pulse.PER_CELL
+    let nas = v3(now[c], now[c + 1], now[c + 2])
+    let old = now.clone()
+    Drop { now, old, grid, part: 0.0, dry: [0.0; 8], turn: [0.0; 8], clock: 0.0, nas, down: false, up: false, poked: 0 }
+}
+
+/// What the heart's clock shows at `t`. It thumps on every 1.25 seconds of the film. After the tenth
+/// second it only stumbles, until the service is back.
+fn heart_clock(t: f32) -> f32 {
+    if t < DIES || t >= BACK { return t + 0.15 }
+    for s in STUMBLES {
+        if t >= s - 0.15 && t < s + 0.45 { return DIES + (t - s) + 0.15 }
+    }
+    DIES - 0.35
+}
+
+/// How fast time passes.
+fn pace(t: f32) -> f32 {
+    if t < BACK + 0.16 { 1.0 } else { lerp(0.26, 1.0, ease(along(t, BACK + 1.9, BACK + 4.2))) }
+}
+
+/// Moves on by one frame of the film, to `t`.
+pub fn Drop.advance(mut d: Drop, t: f32) {
+    if t >= DIES && !d.down {
+        pulse.sim_health(mut d.now, NAS.to_u32(), pulse.DOWN)
+        d.down = true
+    }
+    if t >= BACK && !d.up {
+        pulse.sim_health(mut d.now, NAS.to_u32(), pulse.UP)
+        d.up = true
+    }
+    // Jets of drops, and a finger's touch, where the cut asks for life.
+    for i in 0..JETS.len() {
+        if i >= d.poked && t >= JETS[i] {
+            d.now[pulse.NEXT_JET] = 0.0
+            d.poked = i + 1
+        }
+    }
+    let speed = pace(t)
+    d.clock += speed / FPS
+    while d.clock >= TICK {
+        d.clock -= TICK
+        d.old = d.now.clone()
+        d.now[pulse.TIME] = heart_clock(t) - TICK
+        pulse.sim_step(mut d.now, mut d.grid)
+        if d.now[pulse.NEXT_JET] < 1000.0 { d.now[pulse.NEXT_JET] = 100000.0 }
+        for i in 0..8u64 {
+            let ill = d.now[pulse.CELLS_AT + i * pulse.PER_CELL + 7] == pulse.DOWN
+            let goal: f32 = if ill { 1.0 } else { 0.0 }
+            // It holds out for a moment, then goes fast.
+            let hurry = if ill { 0.5 + 2.6 * along(t, DIES + 0.2, DIES + 1.4) } else { 3.2 }
+            d.dry[i] += (goal - d.dry[i]) * TICK * hurry
+            d.turn[i] += TICK * 0.30 * (1.0 - d.dry[i])
+        }
+        let c = pulse.CELLS_AT + NAS * pulse.PER_CELL
+        d.nas = d.nas.mix(v3(d.now[c], d.now[c + 1], d.now[c + 2]), 0.045)
+    }
+    d.part = clamp01(d.clock / TICK)
+}
+
+@inline
+fn Drop.read(d: Drop, i: u64) -> f32 { d.old[i] + (d.now[i] - d.old[i]) * d.part }
+
+pub fn Drop.beat(d: Drop) -> f32 { d.now[pulse.BEAT] }
+
+/// Middle and height of every particle, and how clotted it is.
+pub fn Drop.beads(d: Drop) -> Vec<(V3, f32)> {
+    let out = Vec.with_capacity<(V3, f32)>(pulse.PARTICLES)
+    for i in 0..pulse.PARTICLES {
+        let p = pulse.HEADER + i * pulse.PER_PARTICLE
+        out.push((v3(d.read(p), d.read(p + 1), d.read(p + 2)), d.now[p + 3]))
+    }
+    out
+}
+
+pub fn Drop.cells(d: Drop, t: f32) -> Vec<Cell> {
+    let out = Vec.with_capacity<Cell>(8)
+    for i in 0..8u64 {
+        let c = pulse.CELLS_AT + i * pulse.PER_CELL
+        let at = v3(d.read(c), d.read(c + 1), d.read(c + 2))
+        let own = i.to_f32() * 2.4
+        let sway_x = 0.30 * std.f32.sin(t * 0.8 + own)
+        let sway_y = 0.30 * std.f32.cos(t * 0.65 + own * 1.7)
+        out.push(Cell {
+            at
+            size: d.now[c + 3]
+            dry: d.dry[i]
+            turn: own + d.turn[i]
+            facing: v3(at.x * 0.75 + sway_x + d.now[c + 4] * 0.2, at.y * 0.75 + sway_y + d.now[c + 5] * 0.2, 0.85)
+        })
+    }
+    out
+}

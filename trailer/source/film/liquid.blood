@@ -1,0 +1,291 @@
+/// Turns the particles into one wet skin and lights it like a glass of blood in a photo studio. The
+/// skin is the dashboard's (soft bumps whose sums melt together); the studio is larger here.
+namespace film
+
+const BLOB: f32 = 0.265
+const BAND: u64 = 12
+
+/// Which part of the drop the picture shows: the point `at` of the drop lies at `x`, `y` of the
+/// picture, and one unit of the drop is `unit` pixels.
+@derive(Copy)
+pub struct Lens { pub x: f32, pub y: f32, pub unit: f32, pub at_x: f32, pub at_y: f32 }
+
+@inline
+pub fn Lens.place(l: Lens, p: V3) -> (f32, f32) {
+    (l.x + (p.x - l.at_x) * l.unit, l.y - (p.y - l.at_y) * l.unit)
+}
+
+/// One spot of the skin.
+@derive(Copy)
+pub struct Skin {
+    pub crowd: f32
+    pub height: f32
+    pub back: f32
+    pub clot: f32
+    pub lean_x: f32
+    pub lean_y: f32
+}
+
+pub struct Pool { pub w: u64, pub h: u64, pub part: f32, pub skin: Vec<Skin> }
+
+fn no_skin() -> Skin { Skin { crowd: 0.0, height: 0.0, back: 0.0, clot: 0.0, lean_x: 0.0, lean_y: 0.0 } }
+
+/// `w` and `h` are the size of the picture. The skin is worked out on a coarser grid, as fine as its
+/// smallest ripple needs.
+pub fn melt(beads: [(V3, f32)], l: Lens, w: u64, h: u64) -> Pool needs { std.tasks.Tasks } {
+    let part = std.f32.min(0.62, 105.0 / l.unit)
+    let pw = (w.to_f32() * part).to_u64() + 2
+    let ph = (h.to_f32() * part).to_u64() + 2
+    let rad = BLOB * l.unit * part
+    let lut = Vec.with_capacity<f32>(257)
+    for i in 0..257u32 { lut.push(std.f32.exp(0.84 * i.to_f32() / 256.0)) }
+    let bulge: [f32] = lut
+    let sums = Vec.filled<Skin>(pw * ph, no_skin())
+    std.tasks.par_for_chunks_mut(mut sums, pw * BAND, { b, mut rows =>
+        let first = b * BAND
+        let count = rows.len() / pw
+        for (p, clot) in beads {
+            let (sx, sy) = l.place(p)
+            let cx = sx * part
+            let cy = sy * part
+            if cy + rad < first.to_f32() || cy - rad > (first + count).to_f32() || cx + rad < 0.0 || cx - rad > pw.to_f32() { continue }
+            let top = std.f32.exp(4.0 * std.f32.min(p.z, 1.3))
+            let low = std.f32.exp(4.0 * std.f32.min(-p.z, 1.3))
+            for y in 0..count {
+                let qy = ((first + y).to_f32() + 0.5 - cy) / rad
+                let room = 1.0 - qy * qy
+                if room <= 0.0 { continue }
+                let reach = std.f32.sqrt(room) * rad
+                for x in pixel_lo(cx - reach, pw)..pixel_hi(cx + reach, pw) {
+                    let qx = (x.to_f32() + 0.5 - cx) / rad
+                    let f = room - qx * qx
+                    if f <= 0.0 { continue }
+                    let weight = f * f
+                    let e = weight * bulge[(f * 256.0).to_u64()]
+                    let i = y * pw + x
+                    rows[i].crowd += weight
+                    rows[i].height += e * top
+                    rows[i].back += e * low
+                    rows[i].clot += e * top * clot
+                }
+            }
+        }
+        for i in 0..rows.len() {
+            let s = rows[i]
+            rows[i].clot = s.clot / std.f32.max(s.height, 0.001)
+            rows[i].height = std.f32.ln(s.height + 0.0012) * 0.25
+            rows[i].back = std.f32.ln(s.back + 0.0012) * 0.25
+        }
+    })
+    // The slope, over two distances so that no single particle shows.
+    let out = sums.clone()
+    let src: [Skin] = sums
+    let near = std.num.max((0.030 * l.unit * part + 0.5).to_u64(), 1)
+    let wide = std.num.max((0.072 * l.unit * part + 0.5).to_u64(), 2)
+    std.tasks.par_for_chunks_mut(mut out, pw, { y, mut line =>
+        for x in 0..pw {
+            if line[x].crowd < 0.2 { continue }
+            let (ax, ay) = slope(src, pw, ph, x, y, near)
+            let (bx, by) = slope(src, pw, ph, x, y, wide)
+            let k = l.unit * part
+            line[x].lean_x = lerp(ax, bx, 0.5) * k
+            line[x].lean_y = lerp(ay, by, 0.5) * k
+        }
+    })
+    Pool { w: pw, h: ph, part, skin: out }
+}
+
+fn slope(s: [Skin], w: u64, h: u64, x: u64, y: u64, e: u64) -> (f32, f32) {
+    let l = if x >= e { x - e } else { 0 }
+    let r = std.num.min(x + e, w - 1)
+    let u = (if y >= e { y - e } else { 0 }) * w
+    let d = std.num.min(y + e, h - 1) * w
+    let m = y * w
+    let gx = s[u + r].height + 2.0 * s[m + r].height + s[d + r].height - s[u + l].height - 2.0 * s[m + l].height - s[d + l].height
+    let gy = s[u + l].height + 2.0 * s[u + x].height + s[u + r].height - s[d + l].height - 2.0 * s[d + x].height - s[d + r].height
+    (gx / (8.0 * e.to_f32()), gy / (8.0 * e.to_f32()))
+}
+
+@inline
+fn between(a: Skin, b: Skin, t: f32) -> Skin {
+    Skin {
+        crowd: lerp(a.crowd, b.crowd, t), height: lerp(a.height, b.height, t), back: lerp(a.back, b.back, t)
+        clot: lerp(a.clot, b.clot, t), lean_x: lerp(a.lean_x, b.lean_x, t), lean_y: lerp(a.lean_y, b.lean_y, t)
+    }
+}
+
+/// The skin at a place of the picture, in pixels.
+@inline
+pub fn Pool.at(p: Pool, x: f32, y: f32) -> Skin {
+    let gx = std.f32.clamp(x * p.part - 0.5, 0.0, p.w.to_f32() - 1.01)
+    let gy = std.f32.clamp(y * p.part - 0.5, 0.0, p.h.to_f32() - 1.01)
+    let ix = gx.to_u64()
+    let iy = gy.to_u64()
+    let q = iy * p.w + ix
+    let u = gx - ix.to_f32()
+    between(between(p.skin[q], p.skin[q + 1], u), between(p.skin[q + p.w], p.skin[q + p.w + 1], u), gy - iy.to_f32())
+}
+
+/// How much of a lamp of half-size `w` by `h` the reflected ray `r` meets. A window has a cross in it.
+fn lamp(r: V3, at: V3, w: f32, h: f32, edge: f32, window: bool) -> f32 {
+    let z = r.dot(at)
+    if z <= 0.0 { return 0.0 }
+    let side = v3(0.0, 1.0, 0.001).cross(at).unit()
+    let up = at.cross(side)
+    let dx = std.f32.abs(r.dot(side) / z)
+    let dy = std.f32.abs(r.dot(up) / z)
+    let lit = std.f32.smoothstep(edge, -edge, std.f32.max(dx - w, dy - h))
+    if !window { return lit }
+    lit * std.f32.smoothstep(0.012, 0.030, dx) * std.f32.smoothstep(0.012, 0.030, dy)
+}
+
+/// The studio, seen only as reflections: a tall window, a strip light, a low red glow and a small lamp.
+/// `blur` is how far apart the rays of neighbouring pixels go, so that tight curves don't sparkle.
+pub fn studio(r: V3, blur: f32) -> V3 {
+    let floor = std.f32.pow(std.f32.max(0.0, -r.y), 1.6)
+    let c = v3(0.022 + 0.40 * floor, 0.004 + 0.014 * floor, 0.009 + 0.045 * floor)
+    c = c.add(v3(1.42, 1.30, 1.26).mul(lamp(r, v3(-0.55, 0.62, 0.56).unit(), 0.30, 0.36, 0.035 + blur, blur < 0.05)))
+    c = c.add(v3(0.95, 0.52, 0.48).mul(lamp(r, v3(0.90, 0.22, 0.38).unit(), 0.075, 0.70, 0.05 + blur, false)))
+    c = c.add(v3(0.50, 0.12, 0.13).mul(lamp(r, v3(-0.80, -0.48, 0.18).unit(), 0.42, 0.30, 0.12 + blur, false)))
+    c.add(v3(0.90, 0.62, 0.58).mul(lamp(r, v3(0.30, 0.80, 0.52).unit(), 0.10, 0.045, 0.03 + blur, false)))
+}
+
+/// Colour of wet blood with the normal `n`, `thick` deep.
+@inline
+pub fn wet_blood(n: V3, thick: f32, blur: f32) -> V3 {
+    let r = v3(2.0 * n.x * n.z, 2.0 * n.y * n.z, 2.0 * n.z * n.z - 1.0)
+    let rim = 1.0 - n.z
+    let fresnel = 0.035 + 0.965 * rim * rim * rim * rim
+    let lit = std.f32.max(0.0, n.dot(v3(-0.445, 0.712, 0.544)))
+    let c = v3(1.0, 0.070, 0.085).mix(v3(0.36, 0.002, 0.020), 1.0 - std.f32.exp(-thick * 1.5)).mul(0.26 + 1.10 * lit)
+    // Light that went in at the top comes out below, as in a glass of wine.
+    let through = std.f32.max(0.0, n.dot(v3(0.553, -0.754, 0.352)))
+    c = c.add(v3(1.05, 0.045, 0.065).mul(through * through * 0.62))
+    c = c.add(studio(r, blur).mul((0.42 + fresnel) * 1.18))
+    let glint = std.f32.pow(std.f32.max(0.0, r.dot(v3(-0.502, 0.622, 0.602))), 420.0) * 2.4 / (1.0 + blur * 14.0)
+    c.add(v3(glint, glint * 0.95, glint * 0.92))
+}
+
+/// The room and, where there is any, the blood. `beat` is how hard the heart pushes, `mood` how much
+/// light there is.
+pub fn pour(mut f: Frame, p: Pool, cells: [Cell], l: Lens, t: f32, beat: f32, mood: f32) needs { std.tasks.Tasks } {
+    let w = f.w
+    std.tasks.par_for_chunks_mut(mut f.px, w, { row, mut line =>
+        let py = row.to_f32() + 0.5
+        for col in 0..w {
+            let px = col.to_f32() + 0.5
+            let x = (px - l.x) / l.unit + l.at_x
+            let y = (l.y - py) / l.unit + l.at_y
+            let glow = std.f32.exp(-(x * x + y * y) * 0.40) * (0.70 + 0.42 * beat)
+            let c = v3(0.050 + 0.27 * glow, 0.007 + 0.013 * glow, 0.016 + 0.036 * glow).mul(mood)
+            // Other drops, far out of focus.
+            for i in 0..11u32 {
+                let k = i.to_f32()
+                let big = 0.12 + 0.30 * hash2(k, 3.1)
+                let bx = std.f32.fract(hash2(k, 1.7) * 7.0 + t * (0.012 + 0.02 * hash2(k, 5.0))) * 8.0 - 4.0
+                let by = (hash2(k, 9.2) - 0.5) * 3.8 + 0.14 * std.f32.sin(t * 0.3 + k)
+                let d = std.f32.hypot(x - bx, y - by)
+                if d < big {
+                    let disc = std.f32.smoothstep(big, big * 0.82, d) * (0.35 + 0.65 * std.f32.smoothstep(big * 0.35, big, d))
+                    c = c.add(v3(0.085, 0.005, 0.012).mul(disc * mood))
+                }
+            }
+            let s = p.at(px, py)
+            if s.crowd > 0.001 { c = c.add(v3(0.15, 0.004, 0.015).mul(std.f32.smoothstep(0.0, 0.62, s.crowd) * mood)) }
+            if s.crowd > 0.30 {
+                let right = p.at(px + 1.0, py)
+                let below = p.at(px, py + 1.0)
+                let across = std.f32.abs(right.crowd - s.crowd) + std.f32.abs(below.crowd - s.crowd)
+                let bend = std.f32.abs(right.lean_x - s.lean_x) + std.f32.abs(right.lean_y - s.lean_y) + std.f32.abs(below.lean_x - s.lean_x) + std.f32.abs(below.lean_y - s.lean_y)
+                let edge = std.f32.max(across * 0.8, 0.004)
+                let inside = std.f32.smoothstep(0.62 - edge, 0.62 + edge, s.crowd)
+                if inside > 0.0 {
+                    let rip_x = 0.020 * std.f32.sin(y * 11.0 + t * 1.7 + 3.0 * std.f32.sin(x * 3.0))
+                    let rip_y = 0.020 * std.f32.sin(x * 12.0 - t * 1.4 + 3.0 * std.f32.sin(y * 4.0))
+                    let n = v3(-s.lean_x - rip_x, -s.lean_y - rip_y, 1.0).unit()
+                    let thick = std.f32.max(0.0, s.height + s.back - 0.70)
+                    let wet = wet_blood(n, thick, std.f32.max(0.0, bend * n.z * 1.2 - 0.01))
+                    // A clot is dry, dark and rough.
+                    let clot = std.f32.smoothstep(0.03, 0.30, s.clot)
+                    for cell in cells {
+                        if cell.dry < 0.02 { continue }
+                        // It creeps outwards in fingers.
+                        let dx = x - cell.at.x
+                        let dy = y - cell.at.y
+                        let turn = std.f32.atan2(dy, dx)
+                        let ragged = 1.0 + 0.10 * std.f32.sin(turn * 5.0 + 1.3) + 0.14 * std.f32.sin(turn * 17.0 + 0.4) + 0.08 * std.f32.sin(turn * 31.0)
+                        let reach = cell.size * lerp(0.7, 2.25, cell.dry) * ragged
+                        clot = std.f32.max(clot, std.f32.smoothstep(reach, reach * 0.62, std.f32.hypot(dx, dy)) * std.f32.smoothstep(0.05, 0.6, cell.dry))
+                    }
+                    if clot > 0.0 {
+                        let lit = std.f32.max(0.0, n.dot(v3(-0.445, 0.712, 0.544)))
+                        let crust = 0.55 + 0.45 * mottle(x * 17.0 + 40.0, y * 17.0 + 40.0) + 0.30 * mottle(x * 43.0 + 90.0, y * 43.0 + 90.0) + 0.15 * mottle(x * 110.0 + 200.0, y * 110.0 + 200.0)
+                        let rim = 1.0 - n.z
+                        let dry = v3(0.150, 0.030, 0.034).mul((0.35 + 0.95 * lit) * crust).add(v3(0.55, 0.20, 0.17).mul(rim * rim * 0.35))
+                        wet = wet.mix(dry, clot * 0.88)
+                    }
+                    // Cells press on the blood and keep some light off it.
+                    let shade: f32 = 1.0
+                    for cell in cells {
+                        let dx = (x - cell.at.x - cell.size * 0.16) / cell.size
+                        let dy = (y - cell.at.y + cell.size * 0.24) / cell.size
+                        let d2 = dx * dx + dy * dy
+                        if d2 < 4.0 { shade *= 1.0 - 0.62 * std.f32.exp(-d2 * 1.15) * clamp01(1.0 + (cell.at.z - s.height) * 1.5) }
+                    }
+                    c = c.mix(wet.mul(shade * lerp(0.25, 1.0, mood)), inside)
+                }
+            }
+            line[col] = c
+        }
+    })
+}
+
+/// How wide the logo's drop is at height `y`.
+fn girth(table: [f32], y: f32) -> f32 {
+    if y <= 0.0 { return std.f32.sqrt(std.f32.max(0.0, 1.0 - y * y)) }
+    let g = std.f32.min(y / 1.833 * 128.0, 127.99)
+    let i = g.to_u64()
+    lerp(table[i], table[i + 1], g - i.to_f32())
+}
+
+/// One perfect drop, as in the logo: round below, drawn out to a point above. `h` is half its width in
+/// layout units, and `squash` flattens it as it lands.
+pub fn emblem(mut f: Frame, cx: f32, cy: f32, h: f32, squash: f32, a: f32, plain: bool) needs { std.tasks.Tasks } {
+    if a <= 0.0 { return () }
+    let w = f.w
+    let s = f.s
+    // The outline of web/icon.svg, turned around its axis: how wide it is at each height.
+    let wide = Vec.with_capacity<f32>(129)
+    for i in 0..129u32 {
+        let y = i.to_f32() / 128.0 * 1.833
+        let lo: f32 = 0.0
+        let hi: f32 = 1.0
+        for _ in 0..24 {
+            let m = (lo + hi) * 0.5
+            let q = 1.0 - m
+            if q * q * q * 1.833 + 3.0 * q * q * m * 1.167 + 3.0 * q * m * m * 0.611 > y { lo = m } else { hi = m }
+        }
+        let q = 1.0 - lo
+        wide.push(3.0 * q * q * lo * 0.472 + 3.0 * q * lo * lo + lo * lo * lo)
+    }
+    let table: [f32] = wide
+    let sx = h * s * (1.0 + squash * 0.5)
+    let sy = h * s * (1.0 - squash)
+    std.tasks.par_for_chunks_mut(mut f.px, w, { row, mut line =>
+        let y = (cy * s - row.to_f32() - 0.5) / sy
+        if y > -1.05 && y < 1.90 {
+            let r = if y < 1.833 { girth(table, y) } else { 0.0 }
+            for col in pixel_lo(cx * s - sx - 2.0, w)..pixel_hi(cx * s + sx + 2.0, w) {
+                let x = (col.to_f32() + 0.5 - cx * s) / sx
+                // Distance to the outline, good enough within a pixel of it.
+                let steep = (girth(table, std.f32.min(y + 0.01, 1.833)) - girth(table, y - 0.01)) / 0.02
+                let inside = clamp01((r - std.f32.abs(x)) * sx / std.f32.sqrt(1.0 + steep * steep) + 0.5)
+                if inside <= 0.0 { continue }
+                let z = std.f32.sqrt(std.f32.max(r * r - x * x, 0.0))
+                let n = v3(x, -r * steep, z + 0.02).unit()
+                let c = if plain { ink() } else { wet_blood(n, z * 1.1, std.f32.max(0.0, 0.9 - r * 5.0)) }
+                line[col] = line[col].mix(c, inside * a)
+            }
+        }
+    })
+}
