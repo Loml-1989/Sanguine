@@ -1,0 +1,4 @@
+
+/* Only in the demo. */
+.verdict .demo { margin-top: .5rem; font-size: .875rem; pointer-events: auto; }
+.verdict .demo a { color: inherit; font-weight: 700; }

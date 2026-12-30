@@ -16,7 +16,7 @@ blood test --frozen
 (cd scene && blood test --frozen)
 tools/scene.py --check
 tools/embed.sh --check
-node --test web_tests/
+node --test "web_tests/*.test.js"
 blood build --frozen sanguine.main -o ./sanguine
 tools/smoke.sh ./sanguine
 ```

@@ -2,6 +2,8 @@
 
 An uptime monitor for your homelab and for services on the internet, written in [Blood](https://github.com/anomalyco/blood). It is one program with one settings file and one small history file: no database, no account, no telemetry.
 
+**[Try the demo](https://loml-1989.github.io/Sanguine/)**, which shows the real dashboard with made-up services.
+
 ![The dashboard: a glossy drop of blood with eight red cells afloat on it, one of them pale and spiky, beside the words "NAS is down"](docs/dashboard.png)
 
 The picture is a drop of blood that beats, and every service is a red cell afloat on it. One that goes down drains to the colour of bone, and the blood around it clots. When it comes back, it makes a splash. Tap a cell to open its history.
@@ -138,7 +140,7 @@ blood test                     # the tests
 blood check                    # types, ownership and services
 tools/smoke.sh ./sanguine      # runs a build against local services
 (cd scene && blood test)       # the drop's own tests
-node --test web_tests/         # the dashboard's tests
+node --test "web_tests/*.test.js"  # the dashboard's tests
 tools/scene.py                 # after changing scene/pulse.blood: translates it into web/pulse.js
 tools/build-scene.sh           # and compiles it into src/pulse_wasm.blood
 tools/embed.sh                 # after either, or changing web/: copies web/ into src/assets.blood
@@ -153,6 +155,7 @@ tools/embed.sh                 # after either, or changing web/: copies web/ int
 | `src/registry.blood`, `src/main.blood` | Shared state, workers and startup |
 | `scene/pulse.blood` | How the drop moves: 900 particles that crowd, cling, splash and clot. It has no access to files, network or clock |
 | `web/scene.js` | Draws the drop with WebGL and passes on your finger |
+| `demo/` | Builds the demo: the files of `web/` with a stand-in for the program. Every push to `main` publishes it |
 | `web/` | The rest of the dashboard, in plain JavaScript without libraries |
 
 To release, set the version in `package.blood` and `src/main.blood`, describe it in `CHANGELOG.md`, then push a tag such as `v0.2.0`. GitHub Actions builds the archives and the container image.

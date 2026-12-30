@@ -80,7 +80,7 @@ jobs:
           node tools/scene_parity.mjs "$RUNNER_TEMP/pulse.wasm"
 
       - name: Run web tests
-        run: node --test web_tests/
+        run: node --test "web_tests/*.test.js"
 
       - name: Build sanguine
         run: blood build --frozen sanguine.main -o ./sanguine
