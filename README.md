@@ -158,7 +158,7 @@ tools/embed.sh                 # after either, or changing web/: copies web/ int
 | `demo/` | Builds the demo: the files of `web/` with a stand-in for the program. Every push to `main` publishes it |
 | `web/` | The rest of the dashboard, in plain JavaScript without libraries |
 
-To release, set the version in `package.blood` and `src/main.blood`, describe it in `CHANGELOG.md`, then push a tag such as `v0.2.0`. GitHub Actions builds the archives and the container image.
+To release, set the version in `package.blood` and `src/main.blood`, describe it in `CHANGELOG.md`, save a draft release for a tag such as `v0.2.0` on GitHub with the notes, then push that tag. GitHub Actions builds the archives and the container image and publishes the draft.
 
 The liquid follows [Clavet, Beaudoin and Poulin (2005)](https://doi.org/10.1145/1073368.1073400). Letting Blood do the thinking and the graphics card do the drawing is an idea from [Blood Experiments](https://github.com/helioLJ/blood-experiments).
 
