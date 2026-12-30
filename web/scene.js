@@ -162,8 +162,9 @@ void main() {
 
   let gl, canvas, tags, hint, blob, liquid, cellProgram, cellMesh, blobShape, blobData, cellData, field, target;
   let engine = null, w = null, frame = 0, before = 0, spare = 0, visible = true, tick = 0;
-  let quality = 1, slow = 0, touched = 0, unit = 100, origin = [0, 0], size = [1, 1];
+  let quality = 1, slow = 0, touched = 0, unit = 100, origin = [0, 0], size = [1, 1], fieldSize = null;
   let hover = null, onPick = () => {}, calmed = false, press = null;
+  let resizeObs = null, visObs = null, signals = null;
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const calm = () => calmed || reduced.matches;
   const cells = new Map();
@@ -176,15 +177,21 @@ void main() {
     try {
       const answer = await fetch("/pulse.wasm");
       if (answer.status === 200) {
-        const { instance } = await WebAssembly.instantiate(await answer.arrayBuffer(), {});
-        return lend(instance.exports);
+        const bytes = await answer.arrayBuffer();
+        if (bytes.byteLength > 0) {
+          const { instance } = await WebAssembly.instantiate(bytes, {});
+          return lend(instance.exports);
+        }
       }
-    } catch (e) { console.info("sanguine: running the scene without WebAssembly:", e.message); }
+    } catch (e) { console.info("sanguine: running the scene without WebAssembly:", e?.message || e); }
     if (typeof Pulse === "undefined") await new Promise((done, fail) => {
       const script = document.createElement("script");
-      script.src = "/pulse.js"; script.onload = done; script.onerror = fail;
+      script.src = "/pulse.js";
+      script.onload = done;
+      script.onerror = () => { script.remove(); fail(new Error("failed to load /pulse.js")); };
       document.head.append(script);
     });
+    if (typeof Pulse === "undefined") throw new Error("no pulse simulation available");
     const numbers = new Float32Array(Pulse.pulse_total()), scratch = new Uint32Array(Pulse.pulse_scratch());
     const call = (name) => (...rest) => Pulse["pulse_" + name](numbers, ...rest);
     return { ...calls(call), step: () => Pulse.pulse_step(numbers, scratch), numbers: () => numbers };
@@ -204,21 +211,30 @@ void main() {
 
   function build(vertex, fragment) {
     const program = gl.createProgram();
-    for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-      const shader = gl.createShader(kind);
-      gl.shaderSource(shader, source);
-      gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
-      gl.attachShader(program, shader);
+    const shaders = [];
+    try {
+      for (const [kind, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+        const shader = gl.createShader(kind);
+        shaders.push(shader);
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader) || "shader compile failed");
+        gl.attachShader(program, shader);
+      }
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || "program link failed");
+      const names = {};
+      for (let i = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) {
+        const u = gl.getActiveUniform(program, i).name;
+        names[u] = gl.getUniformLocation(program, u);
+      }
+      return { program, names };
+    } catch (e) {
+      gl.deleteProgram(program);
+      throw e;
+    } finally {
+      for (const shader of shaders) gl.deleteShader(shader);
     }
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
-    const names = {};
-    for (let i = gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) {
-      const u = gl.getActiveUniform(program, i).name;
-      names[u] = gl.getUniformLocation(program, u);
-    }
-    return { program, names };
   }
 
   function shapes() {
@@ -233,12 +249,13 @@ void main() {
       gl.vertexAttribPointer(at, count, gl.FLOAT, false, stride, from);
       gl.vertexAttribDivisor(at, each);
     };
-    cellMesh = { vao: gl.createVertexArray(), count: index.length };
+    const gridBuf = gl.createBuffer(), indexBuf = gl.createBuffer();
+    cellMesh = { vao: gl.createVertexArray(), count: index.length, gridBuf, indexBuf };
     gl.bindVertexArray(cellMesh.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(grid), gl.STATIC_DRAW);
     attribute(0, 2, 0, 0, 0);
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuf);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(index), gl.STATIC_DRAW);
     gl.bindBuffer(gl.ARRAY_BUFFER, (cellData = gl.createBuffer()));
     attribute(1, 4, 44, 0, 1); attribute(2, 4, 44, 16, 1); attribute(3, 3, 44, 32, 1);
@@ -248,43 +265,100 @@ void main() {
     gl.bindVertexArray(null);
   }
 
-  function give_up(why) {
+  function disposeGL() {
+    if (gl && !gl.isContextLost()) {
+      for (const p of [blob, liquid, cellProgram]) if (p?.program) gl.deleteProgram(p.program);
+      for (const b of [cellMesh?.gridBuf, cellMesh?.indexBuf, cellData, blobData]) if (b) gl.deleteBuffer(b);
+      for (const v of [cellMesh?.vao, blobShape]) if (v) gl.deleteVertexArray(v);
+      if (field) gl.deleteTexture(field);
+      if (target) gl.deleteFramebuffer(target);
+    }
+    blob = liquid = cellProgram = cellMesh = blobShape = blobData = cellData = field = target = null;
+    fieldSize = null;
+  }
+
+  function teardown() {
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    resizeObs?.disconnect(); resizeObs = null;
+    visObs?.disconnect(); visObs = null;
+    signals?.abort(); signals = null;
+    disposeGL();
+  }
+
+  function setupGL() {
+    if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) throw new Error("no float textures");
+    blob = build(BLOB_V, BLOB_F);
+    liquid = build(LIQUID_V, LIQUID_F);
+    cellProgram = build(CELL_V, CELL_F);
+    shapes();
+    field = gl.createTexture();
+    target = gl.createFramebuffer();
+  }
+
+  function suspend(why) {
     if (why) console.info("sanguine: the scene is off:", why.message || why);
-    gl = null; canvas.hidden = true; hint.hidden = true;
-    tags.replaceChildren();
+    if (frame) { cancelAnimationFrame(frame); frame = 0; }
+    gl = null; press = null; hover = null;
+    if (canvas) { canvas.style.cursor = ""; canvas.hidden = true; }
+    if (hint) hint.hidden = true;
+    tags?.replaceChildren();
+    blob = liquid = cellProgram = cellMesh = blobShape = blobData = cellData = field = target = null;
+    fieldSize = null;
+  }
+
+  function give_up(why) {
+    teardown();
+    suspend(why);
   }
 
   async function start(options) {
+    teardown();
     canvas = options.canvas; tags = options.tags; hint = options.hint; onPick = options.pick; calmed = options.calm;
+    if (!canvas) return;
     gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "low-power" });
     // The list below carries the same information, so a lost scene is only a plain background.
     if (!gl) return give_up("no WebGL 2");
-    canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); give_up("the browser took the graphics away"); });
+    signals = new AbortController();
+    const sig = { signal: signals.signal };
+    canvas.addEventListener("webglcontextlost", (e) => {
+      e.preventDefault();
+      suspend("the browser took the graphics away");
+    }, sig);
+    canvas.addEventListener("webglcontextrestored", () => {
+      if (!engine) return;
+      gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "low-power" });
+      if (!gl) return give_up("no WebGL 2");
+      try {
+        setupGL();
+      } catch (e) { return give_up(e); }
+      canvas.hidden = false;
+      hint.hidden = calm() || touched > 0;
+      resize();
+      wake();
+    }, sig);
     try {
-      if (!gl.getExtension("EXT_color_buffer_float") && !gl.getExtension("EXT_color_buffer_half_float")) throw new Error("no float textures");
-      blob = build(BLOB_V, BLOB_F);
-      liquid = build(LIQUID_V, LIQUID_F);
-      cellProgram = build(CELL_V, CELL_F);
-      shapes();
-      field = gl.createTexture();
-      target = gl.createFramebuffer();
+      setupGL();
       engine = await connect();
-      if (!gl) return;
       engine.start();
       for (let i = 0; i < 70; i++) engine.step();
     } catch (e) { return give_up(e); }
-    new ResizeObserver(resize).observe(canvas);
-    new IntersectionObserver(([e]) => { visible = e.isIntersecting; wake(); }).observe(canvas);
-    document.addEventListener("visibilitychange", wake);
-    reduced.addEventListener("change", wake);
+    resizeObs = new ResizeObserver(resize);
+    resizeObs.observe(canvas);
+    visObs = new IntersectionObserver((entries) => {
+      visible = entries.at(-1)?.isIntersecting ?? true;
+      syncVisibility();
+    });
+    visObs.observe(canvas);
+    document.addEventListener("visibilitychange", syncVisibility, sig);
+    reduced.addEventListener("change", refreshCalm, sig);
     hint.hidden = calm();
-    listen();
-    resize();
+    listen(sig);
+    if (gl && !gl.isContextLost()) resize();
     set(waiting);
   }
 
   function resize() {
-    if (!gl) return;
+    if (!gl || gl.isContextLost()) return;
     const width = canvas.clientWidth, height = canvas.clientHeight, dense = Math.min(devicePixelRatio || 1, 2) * quality;
     if (!width || !height) return;
     size = [width, height];
@@ -296,21 +370,26 @@ void main() {
     origin = wide ? [width * 0.66, height * 0.49] : [width * 0.5, height * 0.415];
     engine.bounds(-origin[0] / unit + 0.06, (width - origin[0]) / unit - 0.06, -(height * (wide ? 0.98 : 0.80) - origin[1]) / unit, origin[1] / unit - 0.06);
     const fw = Math.max(1, Math.round(width * Math.min(1, dense) * 0.8)), fh = Math.max(1, Math.round(height * Math.min(1, dense) * 0.8));
-    gl.bindTexture(gl.TEXTURE_2D, field);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, fw, fh, 0, gl.RGBA, gl.HALF_FLOAT, null);
-    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, field, 0);
-    const works = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    field.size = [fw, fh];
-    if (!works) return give_up("this graphics chip cannot draw it");
+    if (!fieldSize || fieldSize[0] !== fw || fieldSize[1] !== fh) {
+      gl.bindTexture(gl.TEXTURE_2D, field);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, fw, fh, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, field, 0);
+      const works = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!works) {
+        if (gl.isContextLost()) return;
+        return give_up("this graphics chip cannot draw it");
+      }
+      fieldSize = [fw, fh];
+    }
     wake();
   }
 
   // ---------------------------------------------------------------- hands
 
-  function listen() {
+  function listen(sig) {
     const place = (e) => {
       const b = canvas.getBoundingClientRect();
       return [(e.clientX - b.left - origin[0]) / unit, (origin[1] - e.clientY + b.top) / unit];
@@ -323,7 +402,11 @@ void main() {
       touched = t;
       if (!calm()) engine.finger(mode, x, y, vx, vy);
     };
-    const leave = () => { last = null; press = null; touched = performance.now(); engine.finger(0, 0, 0, 0, 0); };
+    const leave = () => {
+      last = null; press = null; touched = performance.now();
+      canvas.style.cursor = hover ? "pointer" : "";
+      if (engine) engine.finger(0, 0, 0, 0, 0);
+    };
     canvas.addEventListener("pointerdown", (e) => {
       if (!gl || e.button) return;
       press = { x: e.clientX, y: e.clientY, t: performance.now(), far: false };
@@ -332,28 +415,36 @@ void main() {
       move(e, 2);
       hint.hidden = true;
       wake();
-    });
+    }, sig);
     canvas.addEventListener("pointermove", (e) => {
       if (!gl) return;
       if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 9) press.far = true;
+      const beforeHover = hover;
       hover = find(e);
       canvas.style.cursor = hover ? "pointer" : press ? "grabbing" : "";
       move(e, press ? 2 : 1);
-      wake();
-    });
+      if (!calm() || hover !== beforeHover) wake();
+    }, sig);
     canvas.addEventListener("pointerup", (e) => {
       if (!gl) return;
       const tap = press && !press.far && performance.now() - press.t < 350, id = tap && find(e);
+      const beforeHover = hover;
+      if (e.pointerType !== "mouse") hover = null;
       leave();
       if (id) onPick(id);
       else if (tap && !calm()) { const [x, y] = place(e); engine.splash(x, y, 1); }
-      if (e.pointerType !== "mouse") hover = null;
-      wake();
-    });
-    for (const gone of ["pointercancel", "pointerleave"]) canvas.addEventListener(gone, () => { if (!gl) return; leave(); hover = null; wake(); });
+      if (!calm() || hover !== beforeHover) wake();
+    }, sig);
+    for (const gone of ["pointercancel", "pointerleave"]) canvas.addEventListener(gone, () => {
+      if (!gl) return;
+      const beforeHover = hover;
+      hover = null;
+      leave();
+      if (!calm() || beforeHover !== null) wake();
+    }, sig);
     // A quick swipe scrolls the page; a finger that rests first has taken hold of the blood.
-    canvas.addEventListener("touchmove", (e) => { if (press && !calm() && performance.now() - press.t > 180 && e.cancelable) e.preventDefault(); }, { passive: false });
-    canvas.addEventListener("contextmenu", (e) => { if (press) e.preventDefault(); });
+    canvas.addEventListener("touchmove", (e) => { if (press && !calm() && performance.now() - press.t > 180 && e.cancelable) e.preventDefault(); }, { passive: false, signal: signals.signal });
+    canvas.addEventListener("contextmenu", (e) => { if (press) e.preventDefault(); }, sig);
   }
 
   // ---------------------------------------------------------------- services
@@ -363,16 +454,19 @@ void main() {
   // `list` holds { id, name, health, beat }, with the ones that need attention first.
   function set(list) {
     waiting = list;
-    if (!gl || !engine) return;
+    if (!engine) return;
     const few = list.slice(0, 18), now = few.map((m) => m.id);
     // Cells keep their places while the same services are shown.
     const moved = now.slice().sort().join() !== order.slice().sort().join();
+    let changed = moved;
     if (moved) { order = now; engine.cells(order.length); }
-    for (const id of cells.keys()) if (!now.includes(id)) cells.delete(id);
+    for (const id of Array.from(cells.keys())) if (!now.includes(id)) { cells.delete(id); changed = true; }
+    if (hover && !cells.has(hover)) hover = null;
     for (const m of few) {
       const at = order.indexOf(m.id), code = CODE(m.health);
       let c = cells.get(m.id);
-      if (!c) cells.set(m.id, (c = { dry: +(code === 1), rest: +(code === 2), glow: 0, last: m.beat }));
+      if (!c) { cells.set(m.id, (c = { dry: +(code === 1), rest: +(code === 2), glow: 0, last: m.beat })); changed = true; }
+      else if (c.code !== code) changed = true;
       // Places change hands when the list does: nobody recovered, so there is nothing to celebrate.
       if (moved) engine.health(at, 2);
       engine.health(at, code);
@@ -382,11 +476,29 @@ void main() {
       }
       Object.assign(c, { last: m.beat, name: m.name, code });
     }
-    if (calm()) for (let i = 0; i < 90; i++) engine.step();
+    if (calm() && changed) for (let i = 0; i < 90; i++) engine.step();
     wake();
   }
 
   // ---------------------------------------------------------------- every frame
+
+  function syncVisibility() {
+    if (!visible || document.hidden) {
+      if (frame) { cancelAnimationFrame(frame); frame = 0; }
+      return;
+    }
+    wake();
+  }
+
+  function refreshCalm() {
+    if (calm()) {
+      press = null;
+      if (canvas) canvas.style.cursor = hover ? "pointer" : "";
+      if (engine) engine.finger(0, 0, 0, 0, 0);
+    }
+    if (hint) hint.hidden = calm() || touched > 0;
+    wake();
+  }
 
   function wake() {
     if (frame || !gl || !engine || !visible || document.hidden) return;
@@ -396,7 +508,8 @@ void main() {
 
   function draw(t) {
     frame = 0;
-    if (!gl) return;
+    if (!gl || !visible || document.hidden || gl.isContextLost()) return;
+    if (!fieldSize) { resize(); if (!fieldSize) return; }
     const still = calm(), passed = Math.min(0.05, Math.max(0, (t - before) / 1000));
     // Left alone, thirty pictures a second are plenty.
     if (!still && performance.now() - touched > 4000 && ++tick % 2 && passed < 0.025) { frame = requestAnimationFrame(draw); return; }
@@ -405,6 +518,7 @@ void main() {
       spare = Math.min(spare + passed, 0.05);
       while (spare >= 1 / 60) { engine.step(); spare -= 1 / 60; }
       measure(passed);
+      if (!gl || !fieldSize) return;
     }
     w = engine.numbers();
     paint(still, passed);
@@ -419,12 +533,13 @@ void main() {
   }
 
   function paint(still, passed) {
+    if (!fieldSize) return;
     const [width, height] = size, scale = [(2 * unit) / width, (2 * unit) / height];
     const shift = [(2 * origin[0]) / width - 1, 1 - (2 * origin[1]) / height];
     const place = (p) => { gl.uniform2f(p.names.scale, ...scale); gl.uniform2f(p.names.origin, ...shift); };
     // First the sums, on their own small picture.
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
-    gl.viewport(0, 0, ...field.size);
+    gl.viewport(0, 0, ...fieldSize);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.disable(gl.DEPTH_TEST);
@@ -441,9 +556,12 @@ void main() {
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.disable(gl.BLEND);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, field);
+    gl.bindVertexArray(null);
     const dense = canvas.width / width;
     gl.useProgram(liquid.program);
+    gl.uniform1i(liquid.names.field, 0);
     gl.uniform2f(liquid.names.screen, canvas.width, canvas.height);
     gl.uniform2f(liquid.names.middle, origin[0] * dense, (height - origin[1]) * dense);
     gl.uniform1f(liquid.names.unit, unit * dense);
@@ -470,6 +588,7 @@ void main() {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(cellProgram.program);
     place(cellProgram);
+    gl.uniform1i(cellProgram.names.field, 0);
     gl.uniform2f(cellProgram.names.screen, canvas.width, canvas.height);
     gl.bindVertexArray(cellMesh.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, cellData);
@@ -507,5 +626,5 @@ void main() {
     });
   }
 
-  return { start, set, calm(on) { calmed = on; if (on && engine) engine.finger(0, 0, 0, 0, 0); wake(); } };
+  return { start, set, calm(on) { calmed = on; refreshCalm(); } };
 })();

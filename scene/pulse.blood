@@ -374,15 +374,12 @@ fn cell_count(w: [f32]) -> u64 {
 fn ready(w: [f32], g: [u32]) -> bool { w.len() >= TOTAL && g.len() >= SCRATCH }
 
 /// How many numbers the page has to lend.
-@export("pulse_total")
-pub fn total() -> u32 { TOTAL.to_u32() }
+fn total() -> u32 { TOTAL.to_u32() }
 
-@export("pulse_scratch")
-pub fn scratch() -> u32 { SCRATCH.to_u32() }
+fn scratch() -> u32 { SCRATCH.to_u32() }
 
 /// Fills the drop. The particles start in a loose ball and settle by themselves.
-@export("pulse_start")
-pub fn start(mut w: [f32]) {
+fn start(mut w: [f32]) {
     if w.len() < TOTAL { return }
     for i in 0..TOTAL { w[i] = 0.0 }
     w[LEFT] = -2.0
@@ -404,8 +401,7 @@ pub fn start(mut w: [f32]) {
 }
 
 /// The edges of the picture, which the blood sloshes against.
-@export("pulse_bounds")
-pub fn bounds(mut w: [f32], left: f32, right: f32, bottom: f32, top: f32) {
+fn bounds(mut w: [f32], left: f32, right: f32, bottom: f32, top: f32) {
     if w.len() < TOTAL { return }
     w[LEFT] = limit(left, -3.5, -0.5)
     w[RIGHT] = limit(right, 0.5, 3.5)
@@ -414,8 +410,7 @@ pub fn bounds(mut w: [f32], left: f32, right: f32, bottom: f32, top: f32) {
 }
 
 /// Says how many cells there are, and gives each a place spread evenly over the front of the drop.
-@export("pulse_cells")
-pub fn cells(mut w: [f32], count: u32) {
+fn cells(mut w: [f32], count: u32) {
     if w.len() < TOTAL { return }
     let before: u64 = cell_count(w)
     w[CELLS] = limit(count.to_f32(), 0.0, 18.0)
@@ -440,8 +435,7 @@ pub fn cells(mut w: [f32], count: u32) {
 }
 
 /// Tells how a service is. Coming back up is worth a splash.
-@export("pulse_health")
-pub fn health(mut w: [f32], cell: u32, state: f32) {
+fn health(mut w: [f32], cell: u32, state: f32) {
     if w.len() < TOTAL { return }
     let k: u64 = cell.to_u64()
     if k >= cell_count(w) { return }
@@ -454,8 +448,7 @@ pub fn health(mut w: [f32], cell: u32, state: f32) {
 }
 
 /// Where the finger is, how fast it moves, and whether it holds on (2), brushes past (1) or left (0).
-@export("pulse_finger")
-pub fn finger(mut w: [f32], mode: f32, x: f32, y: f32, vx: f32, vy: f32) {
+fn finger(mut w: [f32], mode: f32, x: f32, y: f32, vx: f32, vy: f32) {
     if w.len() < TOTAL { return }
     w[FINGER] = mode
     w[FINGER_X] = limit(x, -4.0, 4.0)
@@ -465,8 +458,7 @@ pub fn finger(mut w: [f32], mode: f32, x: f32, y: f32, vx: f32, vy: f32) {
 }
 
 /// Something hits the blood at x, y: a crown of drops flies up and the skin caves in.
-@export("pulse_splash")
-pub fn splash(mut w: [f32], x: f32, y: f32, force: f32) {
+fn splash(mut w: [f32], x: f32, y: f32, force: f32) {
     if w.len() < TOTAL { return }
     let hard: f32 = limit(force, 0.0, 2.0)
     for i in 0..PARTICLES {
@@ -495,8 +487,7 @@ pub fn splash(mut w: [f32], x: f32, y: f32, force: f32) {
 }
 
 /// A sixtieth of a second passes.
-@export("pulse_step")
-pub fn step(mut w: [f32], mut g: [u32]) {
+fn step(mut w: [f32], mut g: [u32]) {
     if !ready(w, g) { return }
     w[TIME] += STEP
     w[BEAT] = heart(w[TIME])
@@ -540,20 +531,51 @@ pub fn step(mut w: [f32], mut g: [u32]) {
     }
 }
 
+@export("pulse_total")
+pub fn pulse_total() -> u32 { total() }
+
+@export("pulse_scratch")
+pub fn pulse_scratch() -> u32 { scratch() }
+
+@export("pulse_start")
+pub fn pulse_start(mut w: [f32]) { start(mut w) }
+
+@export("pulse_bounds")
+pub fn pulse_bounds(mut w: [f32], left: f32, right: f32, bottom: f32, top: f32) {
+    bounds(mut w, left, right, bottom, top)
+}
+
+@export("pulse_cells")
+pub fn pulse_cells(mut w: [f32], count: u32) { cells(mut w, count) }
+
+@export("pulse_health")
+pub fn pulse_health(mut w: [f32], cell: u32, state: f32) { health(mut w, cell, state) }
+
+@export("pulse_finger")
+pub fn pulse_finger(mut w: [f32], mode: f32, x: f32, y: f32, vx: f32, vy: f32) {
+    finger(mut w, mode, x, y, vx, vy)
+}
+
+@export("pulse_splash")
+pub fn pulse_splash(mut w: [f32], x: f32, y: f32, force: f32) { splash(mut w, x, y, force) }
+
+@export("pulse_step")
+pub fn pulse_step(mut w: [f32], mut g: [u32]) { step(mut w, mut g) }
+
 /// The compiler keeps in the .wasm only what can be reached from here.
 @export("pulse_root")
 pub fn root(connect: u32) -> u32 {
     if connect == 1 {
         let w: [f32; 32] = [0.0; 32]
         let g: [u32; 4] = [0; 4]
-        start(mut w)
-        bounds(mut w, 0.0, 0.0, 0.0, 0.0)
-        cells(mut w, 0)
-        health(mut w, 0, 0.0)
-        finger(mut w, 0.0, 0.0, 0.0, 0.0, 0.0)
-        splash(mut w, 0.0, 0.0, 0.0)
-        step(mut w, mut g)
-        return total() + scratch()
+        pulse_start(mut w)
+        pulse_bounds(mut w, 0.0, 0.0, 0.0, 0.0)
+        pulse_cells(mut w, 0)
+        pulse_health(mut w, 0, 0.0)
+        pulse_finger(mut w, 0.0, 0.0, 0.0, 0.0, 0.0)
+        pulse_splash(mut w, 0.0, 0.0, 0.0)
+        pulse_step(mut w, mut g)
+        return pulse_total() + pulse_scratch()
     }
     0
 }

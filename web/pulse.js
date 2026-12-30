@@ -461,20 +461,33 @@ function step(w, g) {
         w[p + 2] = limit(w[p + 2], -1.5, 1.5);
     }
 }
+function pulse_total() { return total(); }
+function pulse_scratch() { return scratch(); }
+function pulse_start(w) { return start(w); }
+function pulse_bounds(w, left, right, bottom, top) {
+    return bounds(w, left, right, bottom, top);
+}
+function pulse_cells(w, count) { return cells(w, count); }
+function pulse_health(w, cell, state) { return health(w, cell, state); }
+function pulse_finger(w, mode, x, y, vx, vy) {
+    return finger(w, mode, x, y, vx, vy);
+}
+function pulse_splash(w, x, y, force) { return splash(w, x, y, force); }
+function pulse_step(w, g) { return step(w, g); }
 function root(connect) {
     if (connect === 1) {
         let w = new Array(32).fill(0.0);
         let g = new Array(4).fill(0);
-        start(w);
-        bounds(w, 0.0, 0.0, 0.0, 0.0);
-        cells(w, 0);
-        health(w, 0, 0.0);
-        finger(w, 0.0, 0.0, 0.0, 0.0, 0.0);
-        splash(w, 0.0, 0.0, 0.0);
-        step(w, g);
-        return total() + scratch();
+        pulse_start(w);
+        pulse_bounds(w, 0.0, 0.0, 0.0, 0.0);
+        pulse_cells(w, 0);
+        pulse_health(w, 0, 0.0);
+        pulse_finger(w, 0.0, 0.0, 0.0, 0.0, 0.0);
+        pulse_splash(w, 0.0, 0.0, 0.0);
+        pulse_step(w, g);
+        return pulse_total() + pulse_scratch();
     }
     return 0;
 }
-return { pulse_total: total, pulse_scratch: scratch, pulse_start: start, pulse_bounds: bounds, pulse_cells: cells, pulse_health: health, pulse_finger: finger, pulse_splash: splash, pulse_step: step };
+return { pulse_total: pulse_total, pulse_scratch: pulse_scratch, pulse_start: pulse_start, pulse_bounds: pulse_bounds, pulse_cells: pulse_cells, pulse_health: pulse_health, pulse_finger: pulse_finger, pulse_splash: pulse_splash, pulse_step: pulse_step };
 })();
