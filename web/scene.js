@@ -299,6 +299,8 @@ void main() {
     if (why) console.info("sanguine: the scene is off:", why.message || why);
     if (frame) { cancelAnimationFrame(frame); frame = 0; }
     gl = null; press = null; hover = null;
+    // Nobody is left to let go of the blood.
+    if (engine) engine.finger(0, 0, 0, 0, 0);
     if (canvas) { canvas.style.cursor = ""; canvas.hidden = true; }
     if (hint) hint.hidden = true;
     tags?.replaceChildren();
@@ -309,6 +311,20 @@ void main() {
   function give_up(why) {
     teardown();
     suspend(why);
+  }
+
+  // Makes everything anew after the browser gave the graphics back. If they are lost again meanwhile,
+  // the next "webglcontextrestored" comes here once more.
+  function restore() {
+    gl = canvas.getContext("webgl2");
+    if (!gl) return give_up("no WebGL 2");
+    try {
+      setupGL();
+    } catch (e) { return gl.isContextLost() ? suspend(e) : give_up(e); }
+    canvas.hidden = false;
+    hint.hidden = calm() || touched > 0;
+    resize();
+    wake();
   }
 
   async function start(options) {
@@ -324,20 +340,10 @@ void main() {
       e.preventDefault();
       suspend("the browser took the graphics away");
     }, sig);
-    canvas.addEventListener("webglcontextrestored", () => {
-      if (!engine) return;
-      gl = canvas.getContext("webgl2", { antialias: true, alpha: false, powerPreference: "low-power" });
-      if (!gl) return give_up("no WebGL 2");
-      try {
-        setupGL();
-      } catch (e) { return give_up(e); }
-      canvas.hidden = false;
-      hint.hidden = calm() || touched > 0;
-      resize();
-      wake();
-    }, sig);
+    // While `connect` is under way there is nothing to draw yet; what follows it looks again.
+    canvas.addEventListener("webglcontextrestored", () => { if (engine) restore(); }, sig);
     try {
-      setupGL();
+      try { setupGL(); } catch (e) { if (!gl.isContextLost()) throw e; }
       engine = await connect();
       engine.start();
       for (let i = 0; i < 70; i++) engine.step();
@@ -351,9 +357,10 @@ void main() {
     visObs.observe(canvas);
     document.addEventListener("visibilitychange", syncVisibility, sig);
     reduced.addEventListener("change", refreshCalm, sig);
-    hint.hidden = calm();
+    hint.hidden = calm() || !gl;
     listen(sig);
-    if (gl && !gl.isContextLost()) resize();
+    if (gl && field && !gl.isContextLost()) resize();
+    else if (!canvas.getContext("webgl2").isContextLost()) restore();
     set(waiting);
   }
 

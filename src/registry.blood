@@ -51,6 +51,7 @@ pub layer Registry.Live(move world: World, move first: Settings): Registry {
 
     fn claim(now_ms: u64, now_s: u64) -> Claim {
         std.sync.Shared.with_mutex(state, { mut w =>
+            w.tick(now_ms, now_s)
             let notices: Vec<Notice> = []
             let job = w.claim(now_ms, now_s, mut notices)
             for n in notices { w.post(n) }

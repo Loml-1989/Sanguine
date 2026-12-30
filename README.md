@@ -14,7 +14,7 @@ It is also there to play with: tap the drop to splash it, or hold it and pull. C
 - Checks **HTTP** and HTTPS addresses (status and keyword, following redirects), **TCP** ports, and **push** monitors for cron jobs and backups
 - Forgives a set number of failures before it calls a service down, looking again after 10 seconds
 - Knows the difference between "the site is down" and "my internet is down" (`depends_on`)
-- Alerts through **ntfy** or a JSON **webhook**, both of which you can host yourself. An alert that can't be delivered is tried again for a day, also after a restart, and never holds up the checks
+- Alerts through **ntfy** or a JSON **webhook**, both of which you can host yourself. An alert that can't be delivered is tried again for about a day, also after a restart, and never holds up the checks
 - Is set up **from the dashboard**: add, edit, pause and mute services, choose where alerts go and send a test, all without a restart or a settings file
 - Finds a service by typing `/`, shows only what is down, sorts by speed or uptime, and lists recent outages
 - Keeps 90 days of history. Outages, alerts and pauses are on disk within seconds; after a power cut, up to 5 minutes of response times may be missing
@@ -24,7 +24,7 @@ It is also there to play with: tap the drop to splash it, or hold it and pull. C
 
 - It connects only to the services you list, where they redirect, the notification channels you add and your DNS resolver.
 - A site on the internet sees what any visitor shows it: your public IP address, plus the name and version of sanguine. The checks send nothing else about you.
-- A public site can't redirect a check to a private address in your home. The address is judged at the moment of connecting, so changing DNS answers don't help it.
+- A public site can't redirect a check to a private address in your home. The address is judged at the moment of connecting, so changing DNS answers don't help it. A check that starts at home and leaves can't be sent back in either.
 - The dashboard loads nothing from other hosts, sets no cookies and remembers only your order and motion choices, in your own browser. Its typeface is built in. A strict Content-Security-Policy enforces the first part.
 - Requests to the dashboard are not logged.
 - It listens on `127.0.0.1` until you say otherwise.

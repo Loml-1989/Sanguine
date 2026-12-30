@@ -177,6 +177,27 @@ function buildChannelEdit(editing) {
   return { id: editing.id, name, type: editing.type, url, token, has_token };
 }
 
+// Fits what is being typed to `current`, the channel as another window left it, and says what to look
+// at. The typed name, address and token stay.
+function rebaseChannelEdit(draft, current) {
+  if (!current) {
+    draft.hadToken = false;
+    draft.remove_token = false;
+    draft.oldUrl = "";
+    return "That channel was removed elsewhere; saving again will add it back.";
+  }
+  const had = draft.hadToken, was = draft.oldUrl;
+  draft.hadToken = Boolean(current.has_token);
+  draft.oldUrl = current.url;
+  if (!draft.hadToken) draft.remove_token = false;
+  if (current.url !== was) {
+    // An address nobody touched here follows the change made there.
+    if (draft.url.trim() === was) { draft.url = current.url; return "Its address was changed to the one shown now."; }
+    return "Its address was changed elsewhere to " + current.url + "; saving again will use yours.";
+  }
+  return had !== draft.hadToken ? (draft.hadToken ? "It has an access token now." : "Its access token was removed.") : "";
+}
+
 function applyChannelEdit(channels, editing) {
   const updated = buildChannelEdit(editing);
   const out = channels.slice();
@@ -654,6 +675,11 @@ async function openForm(old) {
     form = fetched;
     if (!form.can_edit) throw new Error(form.why_not);
   } catch (e) { toast(e.message); return; }
+  if (old) {
+    // Another window may have changed it since the page last asked.
+    old = form.settings.monitors.find((f) => f.id === old.id);
+    if (!old) { toast("That service was deleted in another window."); refresh(); return; }
+  }
   view = { kind: "form", more: false };
   const draft = { ...NEW, ...(old || {}) };
   if (!draft.token) draft.token = secret();
@@ -865,10 +891,9 @@ function drawSettings(problem) {
         await save((x) => { x.channels = applyChannelEdit(x.channels, draft); });
       } catch (err) {
         let msg = err.message;
-        if (err.status === 409 && err.refetched && !form.settings.channels.some((x) => x.id === draft.id)) {
-          draft.hadToken = false;
-          draft.oldUrl = "";
-          msg = formatConflictMessage(true, "That channel was removed elsewhere; saving again will add it back.");
+        if (err.status === 409 && err.refetched) {
+          const extra = rebaseChannelEdit(draft, form.settings.channels.find((x) => x.id === draft.id));
+          msg = formatConflictMessage(true, extra);
         }
         drawSettings(msg);
         $("sheet").querySelector(".problem")?.scrollIntoView({ block: "center" });
@@ -1094,6 +1119,7 @@ if (typeof module === "object" && module.exports) {
     channelTokenHelp,
     buildChannelEdit,
     applyChannelEdit,
+    rebaseChannelEdit,
     formatConflictMessage,
   };
 }

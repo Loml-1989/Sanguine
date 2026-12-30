@@ -171,3 +171,18 @@ test("channel editing preserves unchanged tokens, requires token on URL change, 
     hadToken: true, remove_token: true, oldUrl: "https://a", url: "https://a",
   }), /removed/i);
 });
+
+test("a channel edit follows what another window did", () => {
+  const draft = () => ({ id: "phone", name: "Pixel", type: "ntfy", url: "https://a/1", oldUrl: "https://a/1", token: "", hadToken: true, remove_token: false });
+  let d = draft();
+  assert.match(logic.rebaseChannelEdit(d, { id: "phone", url: "https://a/2", has_token: false }), /changed to the one shown/);
+  assert.deepEqual([d.url, d.oldUrl, d.hadToken, d.name], ["https://a/2", "https://a/2", false, "Pixel"]);
+  assert.equal(logic.buildChannelEdit(d).has_token, false);
+  d = { ...draft(), url: "https://mine" };
+  assert.match(logic.rebaseChannelEdit(d, { id: "phone", url: "https://a/2", has_token: true }), /saving again will use yours/);
+  assert.equal(d.url, "https://mine");
+  assert.throws(() => logic.buildChannelEdit(d), /typing the access token again/);
+  d = draft();
+  assert.match(logic.rebaseChannelEdit(d, undefined), /removed elsewhere/);
+  assert.equal(logic.buildChannelEdit(d).has_token, false);
+});

@@ -103,6 +103,8 @@ priv fn keep_saving(stop: std.sync.Atomic<bool>, dir: str) needs { Registry, std
         save_now(dir, false)
         std.sys.Clock.sleep(std.time.millis(250))
     }
+    // At once, since a slow check may outlast a container's patience.
+    save_now(dir, true)
 }
 
 priv fn save_now(dir: str, force: bool) needs { Registry, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
@@ -154,11 +156,10 @@ priv fn run(config: Config) -> u8
                 }
             }
             stop.store(true, std.sync.Ordering.Release)
-            // Saved before the workers wind down, too: a slow check may outlast a container's patience.
-            save_now(dir, true)
             watching.cancel()
             why
         }
+        // The saver is gone by now. This adds what the last checks and alerts brought.
         save_now(dir, true)
         if !fault.is_empty() { fail Stop { message: move fault } }
     }

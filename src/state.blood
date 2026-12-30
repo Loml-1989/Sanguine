@@ -115,13 +115,16 @@ priv const PUSH_LOOK_S: u64 = 15
 priv const SAVE_NEWS_S: u64 = 5
 /// How soon a push is on disk, and a save that failed is tried again.
 priv const SAVE_BEAT_S: u64 = 60
-/// How long an alert is tried before it is given up.
-priv const DELIVER_FOR_S: u64 = 86_400
+/// How often an alert is tried before it is given up, which takes about a day. Tries are counted, not
+/// time, because a clock that is set would make an alert old at once.
+priv const DELIVER_TRIES: u64 = 290
 /// The longest wait between two tries.
 priv const DELIVER_WAIT_S: u64 = 300
 /// How often an alert is tried that the other side refuses.
 priv const REFUSED_TRIES: u64 = 5
 priv const KEEP_OUTBOX: u64 = 1000
+/// How far the clocks may drift apart before the wall clock counts as set.
+priv const CLOCK_SLACK_S: u64 = 30
 
 /// A change worth telling someone about.
 @derive(std.Json, Eq, Show)
@@ -204,6 +207,9 @@ pub struct World {
     priv news: bool = false,
     priv beats: bool = false,
     priv save_failed: bool = false,
+    /// Both clocks at the last [[World.tick]].
+    priv tick_ms: u64 = 0,
+    priv tick_s: u64 = 0,
 }
 
 /// What the dashboard shows of one monitor. It leaves out tokens, and addresses unless the settings
@@ -506,10 +512,18 @@ pub fn World.delivered(mut w: World, p: Parcel, receipt: Receipt, now_s: u64) ->
     }
     let .Some(at) = place else { return false }
     w.news = true
+    // What the old address answered says nothing about the one that has been set meanwhile.
+    let moved = if w.channel_of(p.channel.id) is .Some(c) {
+        c.url != p.channel.url || c.bearer != p.channel.bearer || c.kind != p.channel.kind
+    } else { false }
+    if moved && !receipt.fault.is_empty() {
+        w.outbox[at].tries = 0
+        w.outbox[at].next_s = 0
+        return false
+    }
     w.outbox[at].tries += 1
     let tries = w.outbox[at].tries
-    let late = now_s.saturating_sub(p.notice.at) > DELIVER_FOR_S
-    let hopeless = late || (receipt.refused && tries >= REFUSED_TRIES)
+    let hopeless = tries >= DELIVER_TRIES || (receipt.refused && tries >= REFUSED_TRIES)
     if receipt.fault.is_empty() || hopeless {
         let _ = try w.outbox.remove(at)
         return !receipt.fault.is_empty()
@@ -553,6 +567,25 @@ pub fn World.tested(mut w: World, id: str, fault: str, now_s: u64) {
             w.tests[i].fault = fault.clone()
         }
     }
+}
+
+/// Notices when the wall clock was set, as it is on a small computer that starts without one, and
+/// moves the pushes along: a job isn't late because of that. Sleep counts the same, since nothing can
+/// report in then.
+pub fn World.tick(mut w: World, now_ms: u64, now_s: u64) {
+    if w.tick_s != 0 {
+        let expected_s = w.tick_s + now_ms.saturating_sub(w.tick_ms) / 1000
+        let ahead_s = now_s.saturating_sub(expected_s)
+        let behind_s = expected_s.saturating_sub(now_s)
+        if ahead_s <= CLOCK_SLACK_S && behind_s <= CLOCK_SLACK_S { return }
+        for i in 0..w.tracks.len() {
+            let beat_s = w.tracks[i].history.beat_s
+            w.tracks[i].history.beat_s = (beat_s + ahead_s).saturating_sub(behind_s)
+        }
+        w.beats = true
+    }
+    w.tick_ms = now_ms
+    w.tick_s = now_s
 }
 
 /// Hands out the check that has been due longest, if any is due. Push monitors need no worker, so

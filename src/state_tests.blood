@@ -293,11 +293,54 @@ test "an alert outlasts a restart and is given up in the end" {
     }
     assert second.next_parcel(now) is .None
 
-    second.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: now })
-    let .Some(p) = second.next_parcel(now) else { assert false; return }
-    assert !second.delivered(p, Receipt { fault: "timed out" }, now + 80_000)
-    let .Some(q) = second.next_parcel(now + 86_401) else { assert false; return }
-    assert second.delivered(q, Receipt { fault: "timed out" }, now + 86_401)
+    // One that can't be reached is tried for about a day, whatever the clock says.
+    second.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 10 })
+    let start = now
+    let done = false
+    while !done {
+        let .Some(p) = second.next_parcel(now) else {
+            now += 1
+            continue
+        }
+        done = second.delivered(p, Receipt { fault: "timed out" }, now)
+    }
+    assert now - start > 80_000 && now - start < 90_000
+}
+
+test "an alert that was refused gets a fresh start at a new address" {
+    let w = World.new(Plan { channels: [phone()] }, [], 1000)
+    w.post(Notice { id: "nas", name: "NAS", up: false, reason: "x", down_s: 0, at: 1000 })
+    let now: u64 = 1000
+    for _ in 0..4u64 {
+        let .Some(p) = w.next_parcel(now) else { assert false; return }
+        assert !w.delivered(p, Receipt { fault: "status 404", refused: true }, now)
+        now += 300
+    }
+    let .Some(last) = w.next_parcel(now) else { assert false; return }
+    let moved = phone()
+    moved.url = "http://ntfy.lan/b"
+    w.apply(Plan { channels: [moved] }, now)
+    assert !w.delivered(last, Receipt { fault: "status 404", refused: true }, now)
+    let .Some(p) = w.next_parcel(now) else { assert false; return }
+    assert p.channel.url == "http://ntfy.lan/b"
+}
+
+test "a clock that is set makes no job late" {
+    let m = Monitor { id: "job", name: "Job", kind: Kind.Push, token: "0123456789abcdef", interval_s: 100, grace_s: 10 }
+    let w = world_of([m])
+    let late: Vec<Notice> = []
+    w.tick(0, 1000)
+    assert w.beat("0123456789abcdef", 1000)
+    w.tick(20_000, 1_798_574_400)
+    let _ = w.claim(20_000, 1_798_574_400, mut late)
+    assert late.is_empty()
+    // It is still late when its time has really passed, also if the clock goes back.
+    w.tick(50_000, 5000)
+    let _ = w.claim(50_000, 5000, mut late)
+    assert late.is_empty()
+    w.tick(130_000, 5080)
+    let _ = w.claim(130_000, 5080, mut late)
+    assert late.len() == 1
 }
 
 test "a channel that is removed takes its alerts and tests with it" {

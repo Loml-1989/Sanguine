@@ -17,6 +17,8 @@ priv struct WebhookBody {
 priv const SEND_LIMIT_MS: u64 = 10_000
 /// How late an alert has to be to say so.
 priv const LATE_S: u64 = 120
+/// Later than any alert gets: the clock was set.
+priv const MAX_LATE_S: u64 = 604_800
 
 priv fn Notice.heading(n: Notice) -> str {
     if n.id.is_empty() { return "Test alert" }
@@ -56,7 +58,7 @@ priv fn channel_request(c: Channel, n: Notice, words: str) -> http.ClientRequest
 /// What `n` says when it is sent at `now_s`.
 pub fn sentence_at(n: Notice, now_s: u64) -> str {
     let late_s = now_s.saturating_sub(n.at)
-    if late_s < LATE_S { n.sentence() } else { "${n.sentence()} (this alert is ${span_text(late_s)} late)" }
+    if late_s < LATE_S || late_s > MAX_LATE_S { n.sentence() } else { "${n.sentence()} (this alert is ${span_text(late_s)} late)" }
 }
 
 /// Sends `n` through `c` once.
